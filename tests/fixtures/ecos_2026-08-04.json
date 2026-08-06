@@ -1,0 +1,16 @@
+{
+  "StatisticSearch": {
+    "list_total_count": 1,
+    "row": [
+      {
+        "STAT_CODE": "817Y002",
+        "STAT_NAME": "시장금리(일별)",
+        "ITEM_CODE1": "010200000",
+        "ITEM_NAME1": "국고채(3년)",
+        "UNIT_NAME": "연%",
+        "TIME": "20260804",
+        "DATA_VALUE": "3.740"
+      }
+    ]
+  }
+}

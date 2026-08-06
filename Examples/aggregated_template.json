@@ -1,0 +1,24 @@
+{
+  "records": [
+    {
+      "timestamp": "2026-08-01T15:30:00+09:00",
+      "humanRawScore": 72,
+      "humanScore": 28,
+      "confidence": 81,
+      "fearGreedScore": 76,
+      "kospiOpen": 3102.10,
+      "kospiHigh": 3135.80,
+      "kospiLow": 3096.20,
+      "kospiClose": 3120.45,
+      "postCount": 1540,
+      "positiveRatio": 64,
+      "neutralRatio": 21,
+      "negativeRatio": 15,
+      "dataSource": "내 집계 파이프라인",
+      "components": [
+        { "name": "변동성", "score": 70, "weight": 0.25 },
+        { "name": "시장 모멘텀", "score": 82, "weight": 0.35 }
+      ]
+    }
+  ]
+}

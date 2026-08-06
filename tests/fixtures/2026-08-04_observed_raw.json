@@ -1,0 +1,26 @@
+{
+  "date": "2026-08-04",
+  "fixture_type": "observed_local_input_incomplete",
+  "notice": "KRX 계열 값은 기존 프로젝트 입력, 금리 3개는 2026-08-05 ECOS StatisticSearch 실조회로 고정했다. KRX 재수집 인증이 완료되지 않았고 옵션 거래대금이 없어 final 계산에 사용할 수 없다.",
+  "sources": {
+    "krx_fields": "existing_project_input_not_reverified",
+    "rate_fields": "ECOS StatisticSearch/817Y002/D, retrieved 2026-08-05 KST"
+  },
+  "fields": {
+    "kospi_close": 6358.95,
+    "kospi200_close": 1000.03,
+    "new_high_count": 4,
+    "new_low_count": 4,
+    "eligible_kospi_count": 775,
+    "advances": 685,
+    "declines": 70,
+    "vkospi": 82.05,
+    "ktb_total_return_index": 256.94428133851,
+    "government_bond_3y_yield": 3.740,
+    "corporate_aa_3y_yield": 4.441,
+    "corporate_bbb_3y_yield": 10.253,
+    "put_option_value": null,
+    "call_option_value": null
+  },
+  "expected_status": "calculation_blocked"
+}

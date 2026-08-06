@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import sqlite3
+import sys
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Callable
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from collectors.bond_index_collector import BondIndexCollector
+from collectors.base import CollectorError
+from collectors.ecos_rate_collector import ECOSRateCollector
+from collectors.krx_client import KRXDataClient
+from collectors.krx_derivatives_collector import KRXDerivativesCollector
+from collectors.krx_index_collector import KRXIndexCollector
+from collectors.krx_stock_collector import KRXStockCollector
+from collectors.krx_vkopsi_collector import KRXVKOSPICollector
+from collectors.playwright_fallback import KRXPlaywrightDownloadFallback
+from collectors.remote_raw_collector import RemoteRawCollector
+from services.chart_refresher import ChartRefresher
+from services.pipeline import DailyFGIPipeline
+from services.raw_data_validator import REQUIRED_FIELDS, RawDataValidator
+from services.result_writer import ResultWriter
+from services.trading_calendar import SEOUL, TradingCalendar
+
+
+def arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="KOSPI FGI v2.1 daily official-source collection")
+    parser.add_argument("--date", type=date.fromisoformat)
+    parser.add_argument("--now", type=datetime.fromisoformat, help="Test/operations override; timezone required")
+    parser.add_argument("--data-dir", type=Path, default=PROJECT_ROOT / "data")
+    parser.add_argument("--config", type=Path, default=PROJECT_ROOT / "config" / "kospi_fgi_v2_1.json")
+    parser.add_argument("--app-db", type=Path, help="Optional HumanIndicator SQLite path")
+    parser.add_argument("--enable-playwright", action="store_true", help="Use only after KRX direct request requires login")
+    parser.add_argument("--force", action="store_true", help="Operator-only retry beyond the automatic three-attempt limit")
+    parser.add_argument("--raw-api-endpoint", help="Optional raw-record API; uses the same S1-S7 calculator")
+    parser.add_argument("--import-wide-csv", type=Path, help="Import a template-shaped raw CSV into the cumulative raw store")
+    parser.add_argument("--bootstrap", action="store_true", help="Build the minimum 1,384-trading-day raw history, resumably")
+    parser.add_argument("--progress-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--check-krx-open-api", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--self-check", action="store_true", help=argparse.SUPPRESS)
+    return parser.parse_args()
+
+
+class ProgressReporter:
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self.target_date: str | None = None
+
+    def set_target(self, target_date: date) -> None:
+        self.target_date = target_date.isoformat()
+
+    def report(self, fraction: float, phase: str, detail: str | None = None) -> None:
+        if self.path is None:
+            return
+        payload = {
+            "fraction": max(0.0, min(1.0, float(fraction))),
+            "phase": phase,
+            "detail": detail,
+            "target_date": self.target_date,
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, self.path)
+
+
+def acquire_execution_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def discover_app_database(explicit: Path | None) -> Path | None:
+    if explicit:
+        return explicit.expanduser().resolve()
+    candidates = [
+        Path.home() / "Library/Application Support/HumanIndicator/human_indicator.sqlite3",
+        Path.home() / "Library/Containers/com.personal.HumanIndicator/Data/Library/Application Support/HumanIndicator/human_indicator.sqlite3",
+    ]
+    return next((path for path in candidates if path.exists()), None)
+
+
+def app_database_has_final(app_database: Path | None, target_date: date) -> bool:
+    """Return whether the app already owns an authoritative final for a day.
+
+    Imported/verified finals are first-class results in the app.  Re-running
+    the raw collector for the same day would only produce a misleading KRX
+    authentication error while the visible final remains correctly protected.
+    """
+
+    if app_database is None or not app_database.exists():
+        return False
+    try:
+        connection = sqlite3.connect(str(app_database), timeout=5)
+        connection.execute("PRAGMA query_only = ON")
+        row = connection.execute(
+            """SELECT 1 FROM market_snapshots
+            WHERE day_key = ? AND fear_greed_status = 'final'
+              AND fear_greed_score IS NOT NULL
+            LIMIT 1""",
+            (target_date.isoformat(),),
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+    finally:
+        if "connection" in locals():
+            connection.close()
+
+
+def main() -> int:
+    args = arguments()
+    if args.self_check:
+        print(json.dumps({"status": "ok", "calculator": "kospi_fgi_v2_1"}, ensure_ascii=False))
+        return 0
+    progress = ProgressReporter(args.progress_file)
+    execution_lock = None
+    if not args.check_krx_open_api:
+        execution_lock = acquire_execution_lock(args.data_dir / "kospi_fgi_v2_1.lock")
+        if execution_lock is None:
+            progress.report(1.0, "계산 중복 방지", "이미 실행 중인 작업 사용")
+            print(json.dumps({
+                "date": args.date.isoformat() if args.date else "-",
+                "status": "already_running",
+                "attempt": 0,
+                "result": None,
+                "failures": [{
+                    "code": "worker_already_running",
+                    "message": "이미 원자료 계산이 실행 중입니다.",
+                    "source": "process_lock",
+                    "retryable": True,
+                    "details": {},
+                }],
+                "validation_issues": [],
+            }, ensure_ascii=False, indent=2))
+            return 3
+    progress.report(0.0, "실행 준비", "자동 계산 모듈을 시작하는 중")
+    config = json.loads(args.config.read_text(encoding="utf-8"))
+    krx = config["krx"]
+    enable_playwright = args.enable_playwright or os.environ.get("KOSPI_FGI_ENABLE_PLAYWRIGHT") == "1"
+    fallback = KRXPlaywrightDownloadFallback(krx.get("playwright_screens", {})) if enable_playwright else None
+    client = KRXDataClient(
+        browser_fallback=fallback,
+        open_api_auth_key=os.environ.get("KRX_OPEN_API_AUTH_KEY") or None,
+        cache_directory=args.data_dir / "krx-open-api-cache",
+    )
+    writer = ResultWriter(args.data_dir)
+    import_summary = None
+    if args.import_wide_csv:
+        import_summary = writer.import_wide_raw_csv(args.import_wide_csv.expanduser().resolve())
+        if not args.bootstrap and args.date is None:
+            print(json.dumps({
+                "date": "-",
+                "status": "raw_imported",
+                **import_summary,
+            }, ensure_ascii=False, indent=2))
+            return 0
+    calendar = TradingCalendar.from_files(args.data_dir / "krx_trading_days.csv", args.data_dir / "krx_holidays.csv")
+    for record in writer.load_raw_records():
+        if record.field == "kospi_close" and record.status == "final":
+            calendar.confirm_from_kospi(record.date, record.status)
+    now = args.now or datetime.now(SEOUL)
+    if now.tzinfo is None:
+        raise SystemExit("--now에는 시간대 오프셋이 필요합니다.")
+    if args.check_krx_open_api:
+        target_date = args.date or select_target_date(now, calendar, krx_open_api=True)
+        progress.set_target(target_date)
+        progress.report(0.1, "KRX Open API 확인", "6개 승인 서비스에 직접 요청하는 중")
+        check = client.check_open_api_services(target_date)
+        progress.report(1.0, "KRX Open API 확인 완료", check.get("status"))
+        print(json.dumps(check, ensure_ascii=False, indent=2))
+        return 0
+    validator_config = config.get("validation", {})
+    validator = RawDataValidator(
+        valid_stock_count_change_limit=Decimal(str(validator_config.get("valid_stock_count_change_limit", 0.10))),
+        rate_change_limit_percentage_points=Decimal(str(validator_config.get("rate_change_limit_percentage_points", 1.00))),
+        kospi_return_limit=Decimal(str(validator_config.get("kospi_return_limit", 0.15))),
+        vkospi_change_limit=Decimal(str(validator_config.get("vkospi_change_limit", 0.50))),
+        bond_index_return_limit=Decimal(str(validator_config.get("bond_index_return_limit", 0.05))),
+    )
+    if args.raw_api_endpoint:
+        collectors = {
+            "remote_raw": RemoteRawCollector(
+                args.raw_api_endpoint,
+                bearer_token=os.environ.get("KOSPI_FGI_RAW_API_TOKEN") or None,
+            )
+        }
+    else:
+        collectors = {
+            "krx_index": KRXIndexCollector(client),
+            "krx_stock": KRXStockCollector(client, request_interval=0 if client.uses_open_api else 0.15),
+            "krx_derivatives": KRXDerivativesCollector(client, dataset=krx["derivatives_dataset"], query_parameters=krx["derivatives_query"]),
+            "krx_vkopsi": KRXVKOSPICollector(client, dataset=krx["vkospi_dataset"], query_parameters=krx["vkospi_query"]),
+            "bond_index": BondIndexCollector(client, dataset=krx["bond_index_dataset"], query_parameters=krx["bond_index_query"], series_id=krx["bond_index_series_id"]),
+            "ecos_rate": ECOSRateCollector(),
+        }
+    app_db = discover_app_database(args.app_db)
+    chart_refresher = ChartRefresher(writer, app_database_path=app_db)
+    pipeline = DailyFGIPipeline(
+        collectors=collectors,
+        calendar=calendar,
+        writer=writer,
+        validator=validator,
+        chart_refresher=chart_refresher,
+        progress_callback=progress.report,
+    )
+    try:
+        target_date = args.date or select_target_date(now, calendar, krx_open_api=client.uses_open_api)
+        progress.set_target(target_date)
+        progress.report(0.02, "거래일 확인", target_date.isoformat())
+        if args.date is not None and not args.force and not args.bootstrap and app_database_has_final(app_db, target_date):
+            progress.report(1.0, "기존 확정값 사용", target_date.isoformat())
+            print(json.dumps({
+                "date": target_date.isoformat(),
+                "status": "already_final",
+                "attempt": 0,
+                "result": None,
+                "failures": [],
+                "validation_issues": [],
+            }, ensure_ascii=False, indent=2))
+            return 0
+        if args.bootstrap:
+            return run_bootstrap(
+                pipeline,
+                writer,
+                calendar,
+                target_date,
+                now,
+                force=args.force,
+                progress=progress,
+            )
+        if args.date is None:
+            return run_catch_up(
+                pipeline,
+                writer,
+                calendar,
+                target_date,
+                now,
+                progress=progress,
+            )
+        outcome = pipeline.run(target_date, now=now, force=args.force)
+    except RuntimeError as error:
+        blocked_date = args.date or select_target_date(now, calendar, krx_open_api=client.uses_open_api)
+        progress.report(1.0, "계산 중단", str(error))
+        print(json.dumps({"date": blocked_date.isoformat(), "status": "blocked", "message": str(error)}, ensure_ascii=False))
+        return 2
+    print(json.dumps({
+        "date": outcome.target_date.isoformat(),
+        "status": outcome.status,
+        "attempt": outcome.attempt,
+        "result": outcome.result.as_dict() if outcome.result else None,
+        "failures": list(outcome.failures),
+        "validation_issues": list(outcome.validation_issues),
+    }, ensure_ascii=False, indent=2))
+    return 0 if outcome.status in {"final", "already_final", "skipped"} else 2
+
+
+def select_target_date(now: datetime, calendar: TradingCalendar, *, krx_open_api: bool = False) -> date:
+    now_kst = now.astimezone(SEOUL)
+    today = now_kst.date()
+    # Resolve the latest completed calendar day independently of the local raw
+    # cache. One failed recent collection must never send the target back to an
+    # observation cached months or years ago.
+    if krx_open_api:
+        candidate = today - timedelta(days=1)
+        while not calendar.is_krx_trading_day(candidate, allow_unconfirmed_weekday=True):
+            candidate -= timedelta(days=1)
+        return candidate
+    candidate = today if now_kst >= calendar.finalization_cutoff(today) else today - timedelta(days=1)
+    while not calendar.is_krx_trading_day(candidate, allow_unconfirmed_weekday=True):
+        candidate -= timedelta(days=1)
+    return candidate
+
+
+def run_catch_up(
+    pipeline: DailyFGIPipeline,
+    writer: ResultWriter,
+    calendar: TradingCalendar,
+    target_date: date,
+    now: datetime,
+    *,
+    progress: ProgressReporter | None = None,
+) -> int:
+    """Calculate every missing KRX trading day through the latest target."""
+
+    progress = progress or ProgressReporter(None)
+    final_dates = writer.final_result_dates()
+    last_final = max(final_dates) if final_dates else None
+    progress.report(
+        0.02,
+        "누락 거래일 확인",
+        f"마지막 계산일 {last_final.isoformat()}" if last_final else "기존 계산 결과 없음",
+    )
+
+    if last_final is not None and last_final >= target_date:
+        progress.report(1.0, "최신 계산 완료", target_date.isoformat())
+        print(json.dumps({
+            "date": target_date.isoformat(),
+            "status": "already_final",
+            "attempt": 0,
+            "calculated_dates": [],
+            "calculated_count": 0,
+            "failures": [],
+            "validation_issues": [],
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    if last_final is None:
+        candidates = [target_date]
+    else:
+        try:
+            candidates = discover_catch_up_dates(
+                pipeline,
+                calendar,
+                last_final,
+                target_date,
+                progress_callback=lambda completed, total, day: progress.report(
+                    0.02 + (completed / max(1, total)) * 0.16,
+                    "누락 거래일 확인",
+                    f"{completed:,}/{total:,} · {day.isoformat()}",
+                ),
+            )
+        except CollectorError as error:
+            failure = error.as_dict()
+            progress.report(1.0, "누락 계산 중단", str(error))
+            print(json.dumps({
+                "date": target_date.isoformat(),
+                "status": "catchup_blocked",
+                "attempt": 0,
+                "calculated_dates": [],
+                "calculated_count": 0,
+                "failures": [failure],
+                "validation_issues": [],
+            }, ensure_ascii=False, indent=2))
+            return 2
+
+    missing = [day for day in candidates if day not in final_dates]
+    if not missing:
+        progress.report(1.0, "최신 계산 완료", target_date.isoformat())
+        print(json.dumps({
+            "date": target_date.isoformat(),
+            "status": "already_final",
+            "attempt": 0,
+            "calculated_dates": [],
+            "calculated_count": 0,
+            "failures": [],
+            "validation_issues": [],
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    calculated: list[date] = []
+    last_outcome = None
+    total = len(missing)
+    for index, day in enumerate(missing):
+        pipeline.progress_callback = lambda fraction, phase, detail, index=index, day=day: progress.report(
+            0.18 + ((index + fraction) / max(1, total)) * 0.82,
+            "누락 거래일 계산",
+            f"{index + 1:,}/{total:,} · {day.isoformat()} · {detail or phase}",
+        )
+        # A previous transient failure must not permanently block this date.
+        last_outcome = pipeline.run(day, now=now, force=True)
+        if last_outcome.status not in {"final", "already_final"}:
+            progress.report(1.0, "누락 계산 중단", f"{day.isoformat()} · {index + 1:,}/{total:,}")
+            print(json.dumps({
+                "date": day.isoformat(),
+                "status": "catchup_blocked",
+                "attempt": last_outcome.attempt,
+                "calculated_dates": [value.isoformat() for value in calculated],
+                "calculated_count": len(calculated),
+                "remaining_count": total - len(calculated),
+                "failures": list(last_outcome.failures),
+                "validation_issues": list(last_outcome.validation_issues),
+            }, ensure_ascii=False, indent=2))
+            return 2
+        calculated.append(day)
+
+    progress.report(1.0, "누락 계산 완료", f"{len(calculated):,}거래일 · {target_date.isoformat()}")
+    print(json.dumps({
+        "date": target_date.isoformat(),
+        "status": "final",
+        "attempt": last_outcome.attempt if last_outcome else 0,
+        "calculated_dates": [value.isoformat() for value in calculated],
+        "calculated_count": len(calculated),
+        "result": last_outcome.result.as_dict() if last_outcome and last_outcome.result else None,
+        "failures": [],
+        "validation_issues": [],
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def discover_catch_up_dates(
+    pipeline: DailyFGIPipeline,
+    calendar: TradingCalendar,
+    start_exclusive: date,
+    target_date: date,
+    progress_callback: Callable[[int, int, date], None] | None = None,
+) -> list[date]:
+    """Confirm forward KRX trading dates without trusting a stale last date."""
+
+    potential: list[date] = []
+    candidate = start_exclusive + timedelta(days=1)
+    while candidate <= target_date:
+        if candidate.weekday() < 5 and candidate not in calendar.holidays:
+            potential.append(candidate)
+        candidate += timedelta(days=1)
+
+    index_collector = pipeline.collectors.get("krx_index")
+    confirmed: list[date] = []
+    for index, day in enumerate(potential):
+        if day in calendar.trading_dates or index_collector is None:
+            confirmed.append(day)
+        else:
+            try:
+                batch = index_collector.collect(day)
+            except CollectorError as error:
+                if error.code != "stale_source":
+                    raise
+                if day == target_date:
+                    raise CollectorError(
+                        error.code,
+                        f"최신 완료 거래일 {target_date.isoformat()} 원자료가 아직 공개되지 않았습니다.",
+                        source=error.source,
+                        retryable=error.retryable,
+                        details=error.details,
+                    ) from error
+                calendar.holidays.add(day)
+            else:
+                kospi = next(
+                    (
+                        record
+                        for record in batch.records
+                        if record.field == "kospi_close"
+                        and record.status == "final"
+                        and record.value is not None
+                    ),
+                    None,
+                )
+                if kospi is None:
+                    raise CollectorError(
+                        "collector_schema_changed",
+                        "KOSPI 거래일 확인 응답에 확정 종가가 없습니다.",
+                        source="KRX",
+                    )
+                calendar.confirm_from_kospi(day, kospi.status)
+                confirmed.append(day)
+        if progress_callback is not None:
+            progress_callback(index + 1, len(potential), day)
+    return confirmed
+
+
+def run_bootstrap(
+    pipeline: DailyFGIPipeline,
+    writer: ResultWriter,
+    calendar: TradingCalendar,
+    target_date: date,
+    now: datetime,
+    *,
+    force: bool,
+    progress: ProgressReporter | None = None,
+) -> int:
+    progress = progress or ProgressReporter(None)
+    required_days = pipeline.calculator.required_warmup
+    progress.report(0.02, "초기 구축 범위 확인", f"필요 거래일 {required_days:,}일")
+    try:
+        candidates = discover_bootstrap_dates(
+            pipeline,
+            calendar,
+            target_date,
+            required_days,
+            progress_callback=lambda completed, total, day: progress.report(
+                0.02 + (completed / max(1, total)) * 0.18,
+                "초기 구축 범위 확인",
+                f"거래일 {completed:,}/{total:,} · {day.isoformat()}",
+            ),
+        )
+    except CollectorError as error:
+        failure = error.as_dict()
+        print(json.dumps({
+            "date": target_date.isoformat(),
+            "status": "bootstrap_blocked",
+            "attempt": 0,
+            "completed_trading_days": 0,
+            "required_trading_days": required_days,
+            "failures": [failure],
+            "validation_issues": [],
+        }, ensure_ascii=False, indent=2))
+        progress.report(1.0, "초기 구축 중단", str(error))
+        return 2
+
+    def complete_dates() -> set[date]:
+        by_day: dict[date, set[str]] = {}
+        for record in writer.load_raw_records():
+            if record.status == "final" and record.value is not None and record.field in REQUIRED_FIELDS:
+                by_day.setdefault(record.date, set()).add(record.field)
+        return {day for day, fields in by_day.items() if REQUIRED_FIELDS.issubset(fields)}
+
+    completed = complete_dates()
+    last_outcome = None
+    candidate_count = max(1, len(candidates))
+    for index, day in enumerate(candidates):
+        if day in completed:
+            progress.report(
+                0.20 + ((index + 1) / candidate_count) * 0.72,
+                "최근 5년 원자료 구축",
+                f"{index + 1:,}/{candidate_count:,} 거래일 · 기존 자료 확인",
+            )
+            continue
+        # 초기 구축은 수천 건의 공식 API 요청을 여러 번에 나눠 이어갈 수 있어야 한다.
+        # 일일 자동 실행의 3회 제한은 유지하되, 사용자가 다시 누른 초기 구축은 제한하지 않는다.
+        previous_day = calendar.previous_trading_day(day)
+        pipeline.progress_callback = lambda fraction, phase, detail, index=index, day=day: progress.report(
+            0.20 + ((index + fraction) / candidate_count) * 0.72,
+            "최근 5년 원자료 구축",
+            f"{index + 1:,}/{candidate_count:,} · {day.isoformat()} · {detail or phase}",
+        )
+        last_outcome = pipeline.run(
+            day,
+            now=now,
+            force=True,
+            collect_only=True,
+            require_previous=previous_day is not None and previous_day in completed,
+        )
+        completed = complete_dates()
+        if last_outcome.failures:
+            progress.report(
+                1.0,
+                "초기 구축 중단",
+                f"{day.isoformat()} · {index + 1:,}/{candidate_count:,} 거래일",
+            )
+            print(json.dumps({
+                "date": day.isoformat(),
+                "status": "bootstrap_blocked",
+                "attempt": last_outcome.attempt,
+                "completed_trading_days": len(completed.intersection(candidates)),
+                "required_trading_days": required_days,
+                "failures": list(last_outcome.failures),
+                "validation_issues": list(last_outcome.validation_issues),
+            }, ensure_ascii=False, indent=2))
+            return 2
+    pipeline.progress_callback = lambda fraction, phase, detail: progress.report(
+        0.92 + fraction * 0.08,
+        phase,
+        detail,
+    )
+    outcome = pipeline.run(target_date, now=now, force=True)
+    progress.report(1.0, "계산 완료" if outcome.status in {"final", "already_final"} else "계산 중단", target_date.isoformat())
+    print(json.dumps({
+        "date": target_date.isoformat(),
+        "status": outcome.status,
+        "attempt": outcome.attempt,
+        "completed_trading_days": len(complete_dates().intersection(candidates)),
+        "required_trading_days": required_days,
+        "result": outcome.result.as_dict() if outcome.result else None,
+        "failures": list(outcome.failures),
+        "validation_issues": list(outcome.validation_issues),
+    }, ensure_ascii=False, indent=2))
+    return 0 if outcome.status in {"final", "already_final"} else 2
+
+
+def discover_bootstrap_dates(
+    pipeline: DailyFGIPipeline,
+    calendar: TradingCalendar,
+    target_date: date,
+    required_days: int,
+    progress_callback: Callable[[int, int, date], None] | None = None,
+) -> list[date]:
+    """Resolve exact historical KRX trading days before the long bootstrap.
+
+    A plain weekday range includes exchange holidays and makes the collection
+    stop part-way through. Confirm unknown weekdays with the official KOSPI
+    endpoint; its response is disk-cached by KRXDataClient for the collection
+    pass that follows.
+    """
+
+    if required_days < 1:
+        return []
+    index_collector = pipeline.collectors.get("krx_index")
+    candidates: list[date] = []
+    candidate = target_date
+    while len(candidates) < required_days:
+        if candidate.weekday() >= 5 or candidate in calendar.holidays:
+            candidate = candidate.fromordinal(candidate.toordinal() - 1)
+            continue
+        if candidate in calendar.trading_dates:
+            candidates.append(candidate)
+        elif index_collector is None:
+            candidates.append(candidate)
+        else:
+            try:
+                batch = index_collector.collect(candidate)
+            except CollectorError as error:
+                if error.code != "stale_source":
+                    raise
+                if candidate == target_date:
+                    raise CollectorError(
+                        error.code,
+                        f"최신 완료 거래일 {target_date.isoformat()} 원자료가 아직 공개되지 않았습니다.",
+                        source=error.source,
+                        retryable=error.retryable,
+                        details=error.details,
+                    ) from error
+                calendar.holidays.add(candidate)
+            else:
+                kospi = next(
+                    (
+                        record
+                        for record in batch.records
+                        if record.field == "kospi_close"
+                        and record.status == "final"
+                        and record.value is not None
+                    ),
+                    None,
+                )
+                if kospi is None:
+                    raise CollectorError(
+                        "collector_schema_changed",
+                        "KOSPI 거래일 확인 응답에 확정 종가가 없습니다.",
+                        source="KRX",
+                    )
+                calendar.confirm_from_kospi(candidate, kospi.status)
+                candidates.append(candidate)
+        if progress_callback is not None and candidates:
+            progress_callback(len(candidates), required_days, candidate)
+        candidate = candidate.fromordinal(candidate.toordinal() - 1)
+    candidates.reverse()
+    return candidates
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

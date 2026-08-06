@@ -1,0 +1,17 @@
+{
+  "date": "2026-08-04",
+  "fixture_type": "synthetic_determinism_only",
+  "notice": "수집 성공이나 실제 시장값을 주장하지 않는 계산기 회귀 전용 1,384거래일 결정적 수열이다.",
+  "history_generator": "tests.helpers.synthetic_history",
+  "history_trading_days": 1384,
+  "expected": {
+    "fear_greed_score": 50.4,
+    "S1": 2.103174603174603,
+    "S2": 17.22222222222222,
+    "S3": 95.0,
+    "S4": 89.48412698412699,
+    "S5": 88.96825396825396,
+    "S6": 0.03968253968253968,
+    "S7": 59.96031746031746
+  }
+}

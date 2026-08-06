@@ -1,0 +1,24 @@
+{
+  "backed_up_at_kst": "2026-08-05T13:54:49+09:00",
+  "date": "2026-08-04",
+  "fear_greed_score": 43.9,
+  "status_as_imported": "final",
+  "score_before_rounding": 43.85541857142857,
+  "kospi_close": 6358.95,
+  "data_source": "provisional_v2.1|trading_days_close=Naver_KRX_KOSPI|S1=Naver_KOSPI|S2_S3=KRX_KIND_current_universe_plus_Naver_close_reconstruction|S4=missing_data_rule_carry_forward_from_2019-11-07_volume_PCR_backup|S5=missing_VKOSPI_backup_KOSPI200_RV20_ratio|S6=missing_KTB_TR_backup_KODEX_114260|S7=BOK_ECOS_817Y002",
+  "components": {
+    "S1": 20.908347,
+    "S2": 50.204583,
+    "S3": 98.404255,
+    "S4": 76.791531,
+    "S5": 8.96072,
+    "S6": 0.695581,
+    "S7": 51.022913
+  },
+  "invalidating_findings": [
+    "S4 used a carried 2019-11-07 volume-PCR backup instead of five-day KOSPI200 option value PCR.",
+    "S5 used a KOSPI200 RV20 substitute instead of VKOSPI divided by its 50-trading-day SMA.",
+    "S6 used KODEX 114260 as a substitute instead of the government-bond aggregate total-return index.",
+    "The row was labelled provisional by its source but imported and displayed as final."
+  ]
+}

@@ -1,0 +1,890 @@
+{
+  "collector_payloads": {
+    "ecos_rate": {
+      "historical": {
+        "corporate_aa_3y_yield": {
+          "StatisticSearch": {
+            "list_total_count": 1,
+            "row": [
+              {
+                "DATA_VALUE": "4.441",
+                "ITEM_CODE1": "010310000",
+                "ITEM_CODE2": null,
+                "ITEM_CODE3": null,
+                "ITEM_CODE4": null,
+                "ITEM_NAME1": "회사채(3년, AA-, 민평)",
+                "ITEM_NAME2": null,
+                "ITEM_NAME3": null,
+                "ITEM_NAME4": null,
+                "STAT_CODE": "817Y002",
+                "STAT_NAME": "1.3.2.1. 시장금리(일별)",
+                "TIME": "20260804",
+                "UNIT_NAME": "연%",
+                "WGT": null
+              }
+            ]
+          }
+        },
+        "corporate_bbb_3y_yield": {
+          "StatisticSearch": {
+            "list_total_count": 1,
+            "row": [
+              {
+                "DATA_VALUE": "10.253",
+                "ITEM_CODE1": "010320000",
+                "ITEM_CODE2": null,
+                "ITEM_CODE3": null,
+                "ITEM_CODE4": null,
+                "ITEM_NAME1": "회사채(3년, BBB-)",
+                "ITEM_NAME2": null,
+                "ITEM_NAME3": null,
+                "ITEM_NAME4": null,
+                "STAT_CODE": "817Y002",
+                "STAT_NAME": "1.3.2.1. 시장금리(일별)",
+                "TIME": "20260804",
+                "UNIT_NAME": "연%",
+                "WGT": null
+              }
+            ]
+          }
+        },
+        "government_bond_3y_yield": {
+          "StatisticSearch": {
+            "list_total_count": 1,
+            "row": [
+              {
+                "DATA_VALUE": "3.74",
+                "ITEM_CODE1": "010200000",
+                "ITEM_CODE2": null,
+                "ITEM_CODE3": null,
+                "ITEM_CODE4": null,
+                "ITEM_NAME1": "국고채(3년)",
+                "ITEM_NAME2": null,
+                "ITEM_NAME3": null,
+                "ITEM_NAME4": null,
+                "STAT_CODE": "817Y002",
+                "STAT_NAME": "1.3.2.1. 시장금리(일별)",
+                "TIME": "20260804",
+                "UNIT_NAME": "연%",
+                "WGT": null
+              }
+            ]
+          }
+        }
+      },
+      "latest": {
+        "data": {
+          "dataCcnt": 8,
+          "mainIndicatorList": [
+            {
+              "accItem": "1080000",
+              "cdEngNm": "CD(91DAY)",
+              "cdNm": "CD(91일)",
+              "difference": "+0.00",
+              "difference2": null,
+              "obsValue": "     2.93",
+              "originalTimePeriod": "20260804",
+              "timePeriod": "08.04",
+              "tradeTime": "N4"
+            },
+            {
+              "accItem": "1030000",
+              "cdEngNm": "TB(3Year)",
+              "cdNm": "국고채(3년)",
+              "difference": "-0.080",
+              "difference2": null,
+              "obsValue": "     3.660",
+              "originalTimePeriod": "20260805",
+              "timePeriod": "08.05",
+              "tradeTime": "N3"
+            },
+            {
+              "accItem": "1040000",
+              "cdEngNm": "CB(3Year, AA-)",
+              "cdNm": "회사채(3년,AA-)",
+              "difference": "-0.098",
+              "difference2": null,
+              "obsValue": "     4.360",
+              "originalTimePeriod": "20260805",
+              "timePeriod": "08.05",
+              "tradeTime": "N3"
+            },
+            {
+              "accItem": "3010000",
+              "cdEngNm": "USD/KRW",
+              "cdNm": "원달러",
+              "difference": "-8.00",
+              "difference2": "-8.00",
+              "obsValue": "  1424.50",
+              "originalTimePeriod": "20260805",
+              "timePeriod": "08.05",
+              "tradeTime": "14:53"
+            },
+            {
+              "accItem": "3010100",
+              "cdEngNm": "CNY/KRW",
+              "cdNm": "원위안",
+              "difference": "-0.97",
+              "difference2": null,
+              "obsValue": "   211.16",
+              "originalTimePeriod": "20260805",
+              "timePeriod": "08.05",
+              "tradeTime": "14:53"
+            },
+            {
+              "accItem": "3020000",
+              "cdEngNm": "USD/JPY",
+              "cdNm": "엔달러(동경)",
+              "difference": "-0.24",
+              "difference2": null,
+              "obsValue": "   157.67",
+              "originalTimePeriod": "20260805",
+              "timePeriod": "08.05",
+              "tradeTime": "14:53"
+            },
+            {
+              "accItem": "KOSPI",
+              "cdEngNm": "KOSPI",
+              "cdNm": "코스피",
+              "difference": "+269.91",
+              "difference2": null,
+              "obsValue": "  6628.86",
+              "originalTimePeriod": null,
+              "timePeriod": "08.05",
+              "tradeTime": "14:53"
+            },
+            {
+              "accItem": "KOSDAQ",
+              "cdEngNm": "KOSDAQ",
+              "cdNm": "코스닥",
+              "difference": "+19.00",
+              "difference2": null,
+              "obsValue": "   799.72",
+              "originalTimePeriod": null,
+              "timePeriod": "08.05",
+              "tradeTime": "14:53"
+            }
+          ]
+        },
+        "header": {
+          "dptCd": null,
+          "envDvsnCd": "D",
+          "fstChnCd": "WEB",
+          "fstGuid": "20260805145539106WEB1FA646BA8E1C",
+          "fstUsrId": null,
+          "guid": "20260805145539106WEB1FA646BA8E1C",
+          "guidSeq": 1,
+          "infId": null,
+          "ipAddr": "125.189.253.24",
+          "langDvsnCd": "KO",
+          "pageCnt": 1000,
+          "pageNum": 1,
+          "roleId": null,
+          "rspnDtm": "2026080514553936",
+          "rspnDvsnCd": "0",
+          "scrId": "IECOSPC",
+          "sndDtm": "20260805150000000",
+          "sndRspnDvsnCd": "R",
+          "statTaskId": null,
+          "sysCd": "03",
+          "trxCd": "OSUUA03R02",
+          "usrId": "IECOSPC"
+        },
+        "message": {
+          "detailMsgs": [],
+          "msgRepNum": 0
+        }
+      }
+    }
+  },
+  "date": "2026-08-04",
+  "failures": [
+    {
+      "code": "collector_auth_required",
+      "collector": "krx_index",
+      "details": {
+        "csv_failure": {
+          "code": "collector_auth_required",
+          "details": {},
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        },
+        "json_failure": {
+          "code": "collector_network_error",
+          "details": {
+            "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+          },
+          "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+          "retryable": true,
+          "source": "data.krx.co.kr"
+        }
+      },
+      "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+      "retryable": true,
+      "source": "KRX"
+    },
+    {
+      "code": "collector_auth_required",
+      "collector": "krx_stock",
+      "details": {
+        "csv_failure": {
+          "code": "collector_auth_required",
+          "details": {},
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        },
+        "json_failure": {
+          "code": "collector_network_error",
+          "details": {
+            "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+          },
+          "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+          "retryable": true,
+          "source": "data.krx.co.kr"
+        }
+      },
+      "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+      "retryable": true,
+      "source": "KRX"
+    },
+    {
+      "code": "collector_auth_required",
+      "collector": "krx_derivatives",
+      "details": {
+        "csv_failure": {
+          "code": "collector_auth_required",
+          "details": {},
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        },
+        "json_failure": {
+          "code": "collector_network_error",
+          "details": {
+            "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+          },
+          "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+          "retryable": true,
+          "source": "data.krx.co.kr"
+        }
+      },
+      "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+      "retryable": true,
+      "source": "KRX"
+    },
+    {
+      "code": "collector_auth_required",
+      "collector": "krx_vkopsi",
+      "details": {
+        "csv_failure": {
+          "code": "collector_auth_required",
+          "details": {},
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        },
+        "json_failure": {
+          "code": "collector_network_error",
+          "details": {
+            "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+          },
+          "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+          "retryable": true,
+          "source": "data.krx.co.kr"
+        }
+      },
+      "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+      "retryable": true,
+      "source": "KRX"
+    },
+    {
+      "code": "collector_auth_required",
+      "collector": "bond_index",
+      "details": {
+        "csv_failure": {
+          "code": "collector_auth_required",
+          "details": {},
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        },
+        "json_failure": {
+          "code": "collector_network_error",
+          "details": {
+            "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+          },
+          "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+          "retryable": true,
+          "source": "data.krx.co.kr"
+        }
+      },
+      "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+      "retryable": true,
+      "source": "KRX"
+    }
+  ],
+  "records": [
+    {
+      "date": "2026-08-04",
+      "field": "advances",
+      "metadata": {
+        "error": {
+          "code": "collector_auth_required",
+          "details": {
+            "csv_failure": {
+              "code": "collector_auth_required",
+              "details": {},
+              "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+              "retryable": true,
+              "source": "KRX"
+            },
+            "json_failure": {
+              "code": "collector_network_error",
+              "details": {
+                "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+              },
+              "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+              "retryable": true,
+              "source": "data.krx.co.kr"
+            }
+          },
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        }
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "KRX",
+      "source_url_or_dataset": "",
+      "status": "collector_auth_required",
+      "unit": null,
+      "value": null
+    },
+    {
+      "date": "2026-08-04",
+      "field": "call_option_value",
+      "metadata": {
+        "error": {
+          "code": "collector_auth_required",
+          "details": {
+            "csv_failure": {
+              "code": "collector_auth_required",
+              "details": {},
+              "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+              "retryable": true,
+              "source": "KRX"
+            },
+            "json_failure": {
+              "code": "collector_network_error",
+              "details": {
+                "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+              },
+              "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+              "retryable": true,
+              "source": "data.krx.co.kr"
+            }
+          },
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        }
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "KRX",
+      "source_url_or_dataset": "",
+      "status": "collector_auth_required",
+      "unit": null,
+      "value": null
+    },
+    {
+      "date": "2026-08-04",
+      "field": "corporate_aa_3y_yield",
+      "metadata": {
+        "dataset": "817Y002",
+        "item_code": "010310000",
+        "item_name": "회사채(3년, AA-, 민평)"
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "ECOS",
+      "source_url_or_dataset": "StatisticSearch/817Y002/D/010310000",
+      "status": "final",
+      "unit": "percent",
+      "value": 4.441
+    },
+    {
+      "date": "2026-08-04",
+      "field": "corporate_bbb_3y_yield",
+      "metadata": {
+        "dataset": "817Y002",
+        "item_code": "010320000",
+        "item_name": "회사채(3년, BBB-)"
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "ECOS",
+      "source_url_or_dataset": "StatisticSearch/817Y002/D/010320000",
+      "status": "final",
+      "unit": "percent",
+      "value": 10.253
+    },
+    {
+      "date": "2026-08-04",
+      "field": "declines",
+      "metadata": {
+        "error": {
+          "code": "collector_auth_required",
+          "details": {
+            "csv_failure": {
+              "code": "collector_auth_required",
+              "details": {},
+              "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+              "retryable": true,
+              "source": "KRX"
+            },
+            "json_failure": {
+              "code": "collector_network_error",
+              "details": {
+                "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+              },
+              "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+              "retryable": true,
+              "source": "data.krx.co.kr"
+            }
+          },
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        }
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "KRX",
+      "source_url_or_dataset": "",
+      "status": "collector_auth_required",
+      "unit": null,
+      "value": null
+    },
+    {
+      "date": "2026-08-04",
+      "field": "eligible_kospi_count",
+      "metadata": {
+        "error": {
+          "code": "collector_auth_required",
+          "details": {
+            "csv_failure": {
+              "code": "collector_auth_required",
+              "details": {},
+              "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+              "retryable": true,
+              "source": "KRX"
+            },
+            "json_failure": {
+              "code": "collector_network_error",
+              "details": {
+                "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+              },
+              "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+              "retryable": true,
+              "source": "data.krx.co.kr"
+            }
+          },
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        }
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "KRX",
+      "source_url_or_dataset": "",
+      "status": "collector_auth_required",
+      "unit": null,
+      "value": null
+    },
+    {
+      "date": "2026-08-04",
+      "field": "government_bond_3y_yield",
+      "metadata": {
+        "dataset": "817Y002",
+        "item_code": "010200000",
+        "item_name": "국고채(3년)"
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "ECOS",
+      "source_url_or_dataset": "StatisticSearch/817Y002/D/010200000",
+      "status": "final",
+      "unit": "percent",
+      "value": 3.74
+    },
+    {
+      "date": "2026-08-04",
+      "field": "kospi200_close",
+      "metadata": {
+        "error": {
+          "code": "collector_auth_required",
+          "details": {
+            "csv_failure": {
+              "code": "collector_auth_required",
+              "details": {},
+              "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+              "retryable": true,
+              "source": "KRX"
+            },
+            "json_failure": {
+              "code": "collector_network_error",
+              "details": {
+                "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+              },
+              "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+              "retryable": true,
+              "source": "data.krx.co.kr"
+            }
+          },
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        }
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "KRX",
+      "source_url_or_dataset": "",
+      "status": "collector_auth_required",
+      "unit": null,
+      "value": null
+    },
+    {
+      "date": "2026-08-04",
+      "field": "kospi_close",
+      "metadata": {
+        "error": {
+          "code": "collector_auth_required",
+          "details": {
+            "csv_failure": {
+              "code": "collector_auth_required",
+              "details": {},
+              "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+              "retryable": true,
+              "source": "KRX"
+            },
+            "json_failure": {
+              "code": "collector_network_error",
+              "details": {
+                "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+              },
+              "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+              "retryable": true,
+              "source": "data.krx.co.kr"
+            }
+          },
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        }
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "KRX",
+      "source_url_or_dataset": "",
+      "status": "collector_auth_required",
+      "unit": null,
+      "value": null
+    },
+    {
+      "date": "2026-08-04",
+      "field": "ktb_total_return_index",
+      "metadata": {
+        "error": {
+          "code": "collector_auth_required",
+          "details": {
+            "csv_failure": {
+              "code": "collector_auth_required",
+              "details": {},
+              "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+              "retryable": true,
+              "source": "KRX"
+            },
+            "json_failure": {
+              "code": "collector_network_error",
+              "details": {
+                "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+              },
+              "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+              "retryable": true,
+              "source": "data.krx.co.kr"
+            }
+          },
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        }
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "KRX",
+      "source_url_or_dataset": "",
+      "status": "collector_auth_required",
+      "unit": null,
+      "value": null
+    },
+    {
+      "date": "2026-08-04",
+      "field": "new_high_count",
+      "metadata": {
+        "error": {
+          "code": "collector_auth_required",
+          "details": {
+            "csv_failure": {
+              "code": "collector_auth_required",
+              "details": {},
+              "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+              "retryable": true,
+              "source": "KRX"
+            },
+            "json_failure": {
+              "code": "collector_network_error",
+              "details": {
+                "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+              },
+              "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+              "retryable": true,
+              "source": "data.krx.co.kr"
+            }
+          },
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        }
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "KRX",
+      "source_url_or_dataset": "",
+      "status": "collector_auth_required",
+      "unit": null,
+      "value": null
+    },
+    {
+      "date": "2026-08-04",
+      "field": "new_low_count",
+      "metadata": {
+        "error": {
+          "code": "collector_auth_required",
+          "details": {
+            "csv_failure": {
+              "code": "collector_auth_required",
+              "details": {},
+              "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+              "retryable": true,
+              "source": "KRX"
+            },
+            "json_failure": {
+              "code": "collector_network_error",
+              "details": {
+                "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+              },
+              "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+              "retryable": true,
+              "source": "data.krx.co.kr"
+            }
+          },
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        }
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "KRX",
+      "source_url_or_dataset": "",
+      "status": "collector_auth_required",
+      "unit": null,
+      "value": null
+    },
+    {
+      "date": "2026-08-04",
+      "field": "put_option_value",
+      "metadata": {
+        "error": {
+          "code": "collector_auth_required",
+          "details": {
+            "csv_failure": {
+              "code": "collector_auth_required",
+              "details": {},
+              "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+              "retryable": true,
+              "source": "KRX"
+            },
+            "json_failure": {
+              "code": "collector_network_error",
+              "details": {
+                "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+              },
+              "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+              "retryable": true,
+              "source": "data.krx.co.kr"
+            }
+          },
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        }
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "KRX",
+      "source_url_or_dataset": "",
+      "status": "collector_auth_required",
+      "unit": null,
+      "value": null
+    },
+    {
+      "date": "2026-08-04",
+      "field": "unchanged",
+      "metadata": {
+        "error": {
+          "code": "collector_auth_required",
+          "details": {
+            "csv_failure": {
+              "code": "collector_auth_required",
+              "details": {},
+              "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+              "retryable": true,
+              "source": "KRX"
+            },
+            "json_failure": {
+              "code": "collector_network_error",
+              "details": {
+                "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+              },
+              "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+              "retryable": true,
+              "source": "data.krx.co.kr"
+            }
+          },
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        }
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "KRX",
+      "source_url_or_dataset": "",
+      "status": "collector_auth_required",
+      "unit": null,
+      "value": null
+    },
+    {
+      "date": "2026-08-04",
+      "field": "vkospi",
+      "metadata": {
+        "error": {
+          "code": "collector_auth_required",
+          "details": {
+            "csv_failure": {
+              "code": "collector_auth_required",
+              "details": {},
+              "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+              "retryable": true,
+              "source": "KRX"
+            },
+            "json_failure": {
+              "code": "collector_network_error",
+              "details": {
+                "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+              },
+              "message": "공개 자료 요청 실패: HTTP Error 400: Bad Request",
+              "retryable": true,
+              "source": "data.krx.co.kr"
+            }
+          },
+          "message": "KRX가 로그인을 요구합니다. 로그인된 Playwright 세션이 없으면 수집하지 않습니다.",
+          "retryable": true,
+          "source": "KRX"
+        }
+      },
+      "retrieved_at_kst": "2026-08-05T15:00:00+09:00",
+      "source": "KRX",
+      "source_url_or_dataset": "",
+      "status": "collector_auth_required",
+      "unit": null,
+      "value": null
+    }
+  ],
+  "validation_issues": [
+    {
+      "details": {},
+      "field": "kospi_close",
+      "message": "대상일 KRX 거래일이 final KOSPI 종가로 확인되지 않았습니다.",
+      "status": "validation_failed"
+    },
+    {
+      "details": {},
+      "field": "advances",
+      "message": "필수 원자료가 없습니다.",
+      "status": "missing"
+    },
+    {
+      "details": {},
+      "field": "call_option_value",
+      "message": "필수 원자료가 없습니다.",
+      "status": "missing"
+    },
+    {
+      "details": {},
+      "field": "declines",
+      "message": "필수 원자료가 없습니다.",
+      "status": "missing"
+    },
+    {
+      "details": {},
+      "field": "eligible_kospi_count",
+      "message": "필수 원자료가 없습니다.",
+      "status": "missing"
+    },
+    {
+      "details": {},
+      "field": "kospi200_close",
+      "message": "필수 원자료가 없습니다.",
+      "status": "missing"
+    },
+    {
+      "details": {},
+      "field": "kospi_close",
+      "message": "필수 원자료가 없습니다.",
+      "status": "missing"
+    },
+    {
+      "details": {},
+      "field": "ktb_total_return_index",
+      "message": "필수 원자료가 없습니다.",
+      "status": "missing"
+    },
+    {
+      "details": {},
+      "field": "new_high_count",
+      "message": "필수 원자료가 없습니다.",
+      "status": "missing"
+    },
+    {
+      "details": {},
+      "field": "new_low_count",
+      "message": "필수 원자료가 없습니다.",
+      "status": "missing"
+    },
+    {
+      "details": {},
+      "field": "put_option_value",
+      "message": "필수 원자료가 없습니다.",
+      "status": "missing"
+    },
+    {
+      "details": {},
+      "field": "vkospi",
+      "message": "필수 원자료가 없습니다.",
+      "status": "missing"
+    },
+    {
+      "details": {
+        "available": [],
+        "expected_previous": null
+      },
+      "field": null,
+      "message": "전 거래일 원자료가 정확히 연결되지 않았습니다.",
+      "status": "validation_failed"
+    }
+  ]
+}

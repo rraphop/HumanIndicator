@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+import csv
+import json
+import sqlite3
+from datetime import date, datetime, time
+from pathlib import Path
+from typing import Any, Mapping
+
+from .result_writer import RESULT_COLUMNS, ResultWriter
+from .trading_calendar import SEOUL
+
+
+class ChartRefreshError(RuntimeError):
+    pass
+
+
+class ChartRefresher:
+    def __init__(self, writer: ResultWriter, *, app_database_path: Path | None = None) -> None:
+        self.writer = writer
+        self.cache_path = writer.data_directory / "kospi_fgi_v2_1_chart.csv"
+        self.app_database_path = app_database_path
+
+    def refresh(self) -> date:
+        if self.cache_path.exists():
+            self.cache_path.unlink()
+        rows = [row for row in self.writer._read_csv(self.writer.results_path) if row.get("status") == "final"]
+        if not rows:
+            raise ChartRefreshError("그래프에 반영할 final 결과가 없습니다.")
+        rows.sort(key=lambda row: row["date"])
+        ResultWriter._write_csv_atomic(self.cache_path, RESULT_COLUMNS, rows)
+        latest_result_date = date.fromisoformat(rows[-1]["date"])
+        latest_raw_date = self._latest_complete_raw_date()
+        # During a catch-up run, raw records can legitimately be ahead of the
+        # latest calculated result. Reject only a result newer than its source.
+        if latest_raw_date < latest_result_date:
+            raise ChartRefreshError(
+                f"그래프 마지막 날짜({latest_result_date})와 원자료 마지막 final 날짜({latest_raw_date})가 다릅니다."
+            )
+        if self.app_database_path:
+            self._upsert_app_database(rows[-1])
+        reread = self.writer._read_csv(self.cache_path)
+        if not reread or date.fromisoformat(reread[-1]["date"]) != latest_result_date:
+            raise ChartRefreshError("그래프 캐시의 최신 표시 날짜 검증에 실패했습니다.")
+        return latest_result_date
+
+    def _latest_complete_raw_date(self) -> date:
+        from .raw_data_validator import REQUIRED_FIELDS
+
+        by_day: dict[date, set[str]] = {}
+        for record in self.writer.load_raw_records():
+            if record.status == "final" and record.value is not None:
+                by_day.setdefault(record.date, set()).add(record.field)
+        complete = [day for day, fields in by_day.items() if REQUIRED_FIELDS.issubset(fields)]
+        if not complete:
+            raise ChartRefreshError("필수 원자료가 모두 final인 날짜가 없습니다.")
+        return max(complete)
+
+    def _upsert_app_database(self, row: Mapping[str, str]) -> None:
+        path = self.app_database_path
+        if path is None or not path.exists():
+            raise ChartRefreshError(f"앱 SQLite를 찾을 수 없습니다: {path}")
+        day = date.fromisoformat(row["date"])
+        timestamp = datetime.combine(day, time(15, 30), SEOUL).timestamp()
+        calculated_at = datetime.fromisoformat(row["calculated_at"]).timestamp()
+        cutoff = datetime.fromisoformat(row["data_cutoff_at"]).timestamp()
+        components = json.loads(row["components_json"])
+        component_names = {
+            "S1": "S1 시장 모멘텀", "S2": "S2 주가 강세", "S3": "S3 시장 폭",
+            "S4": "S4 풋·콜 옵션 심리", "S5": "S5 시장 변동성",
+            "S6": "S6 안전자산 수요", "S7": "S7 신용위험 선호",
+        }
+        metrics = [
+            {
+                "name": component_names[item["code"]],
+                "score": item["score"], "weight": 1 / 7,
+                "rawValue": item["raw_value"], "percentile": item["percentile"],
+                "sourceDate": row["date"], "source": row["data_source"],
+            }
+            for item in components
+        ]
+        encoded = json.dumps(metrics, ensure_ascii=False, separators=(",", ":")).encode()
+        connection = sqlite3.connect(path, timeout=30)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute("SELECT fear_greed_status FROM market_snapshots WHERE day_key = ?", (row["date"],)).fetchone()
+            if existing:
+                connection.execute(
+                    """UPDATE market_snapshots SET fear_greed_score=?, fear_greed_status='final',
+                    calculated_at=?, data_cutoff_at=?, data_source=?, component_metrics=?, imported_at=?
+                    WHERE day_key=?""",
+                    (float(row["fear_greed_score"]), calculated_at, cutoff, row["data_source"], encoded, datetime.now().timestamp(), row["date"]),
+                )
+            else:
+                connection.execute(
+                    """INSERT INTO market_snapshots (
+                    day_key,timestamp,fear_greed_score,fear_greed_status,calculated_at,data_cutoff_at,
+                    post_count,data_source,imported_at,keyword_metrics,source_metrics,hourly_metrics,component_metrics
+                    ) VALUES (?,?,?,'final',?,?,0,?,?,CAST('[]' AS BLOB),CAST('[]' AS BLOB),CAST('[]' AS BLOB),?)""",
+                    (row["date"], timestamp, float(row["fear_greed_score"]), calculated_at, cutoff, row["data_source"], datetime.now().timestamp(), encoded),
+                )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()

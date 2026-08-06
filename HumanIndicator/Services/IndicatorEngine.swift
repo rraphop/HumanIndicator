@@ -1,0 +1,531 @@
+import Foundation
+
+enum IndicatorEngine {
+    static func clamped(_ value: Double) -> Double {
+        min(100, max(0, value))
+    }
+
+    /// 인간 역지표 60%, 공포·탐욕 역점수 40%. 하나만 있으면 그 값을 그대로 쓴다.
+    static func combinedScore(for snapshot: MarketSnapshot?) -> Double? {
+        guard let snapshot else { return nil }
+        return combinedScore(humanScore: snapshot.humanScore, fearGreedScore: snapshot.fearGreedScore)
+    }
+
+    static func combinedScore(humanScore: Double?, fearGreedScore: Double?) -> Double? {
+        let fearContrarian = fearGreedScore.map { 100 - $0 }
+        return switch (humanScore, fearContrarian) {
+        case let (.some(human), .some(fear)): clamped(human * 0.6 + fear * 0.4)
+        case let (.some(human), .none): clamped(human)
+        case let (.none, .some(fear)): clamped(fear)
+        case (.none, .none): nil
+        }
+    }
+
+    /// 기본 화면과 그래프에는 최신 확정치만 사용한다.
+    static func preferredFearGreedSnapshot(in snapshots: [MarketSnapshot]) -> MarketSnapshot? {
+        snapshots
+            .filter { $0.fearGreedScore != nil && $0.fearGreedStatus == .final }
+            .max { $0.timestamp < $1.timestamp }
+    }
+
+    static func finalFearGreedSnapshots(in snapshots: [MarketSnapshot]) -> [MarketSnapshot] {
+        snapshots
+            .filter { $0.fearGreedScore != nil && $0.fearGreedStatus == .final }
+            .sorted { $0.timestamp < $1.timestamp }
+    }
+
+    static func inferredConfidence(for snapshot: MarketSnapshot?) -> Double? {
+        guard let snapshot else { return nil }
+        if let confidence = snapshot.confidence { return clamped(confidence) }
+        guard snapshot.postCount > 0 else { return nil }
+        let sample = min(70, log10(Double(snapshot.postCount) + 1) * 25)
+        let diversity = min(20, Double(snapshot.sources.count) * 5)
+        let freshness = isDelayed(snapshot.timestamp) ? 0.0 : 10.0
+        return clamped(sample + diversity + freshness)
+    }
+
+    static func isDelayed(_ timestamp: Date, now: Date = .now) -> Bool {
+        now.timeIntervalSince(timestamp) > 36 * 60 * 60
+    }
+
+    static func fearGreedChanges(in snapshots: [MarketSnapshot]) -> FearGreedChange {
+        let values = finalFearGreedSnapshots(in: snapshots).reversed().compactMap { snapshot in
+            snapshot.fearGreedScore.map { (snapshot.timestamp, $0) }
+        }
+        guard let current = values.first?.1 else {
+            return FearGreedChange(daily: nil, weekly: nil, monthly: nil)
+        }
+        func change(at index: Int) -> Double? {
+            guard values.indices.contains(index) else { return nil }
+            return current - values[index].1
+        }
+        return FearGreedChange(daily: change(at: 1), weekly: change(at: 5), monthly: change(at: 20))
+    }
+
+    static func accuracies(in snapshots: [MarketSnapshot]) -> [AccuracyMetric] {
+        // KOSPI 종가가 있는 행만 거래일로 간주해 주말·휴일 게시물 행이 horizon을 밀지 않게 한다.
+        let ordered = snapshots
+            .filter { $0.kospiClose != nil }
+            .sorted { $0.timestamp < $1.timestamp }
+        return [1, 5, 20].map { horizon in
+            var correct = 0
+            var samples = 0
+            for index in ordered.indices {
+                let futureIndex = index + horizon
+                guard ordered.indices.contains(futureIndex),
+                      let signal = ordered[index].humanScore,
+                      let currentClose = ordered[index].kospiClose,
+                      let futureClose = ordered[futureIndex].kospiClose,
+                      currentClose != 0 else { continue }
+
+                let returnRate = (futureClose - currentClose) / currentClose * 100
+                let matched: Bool
+                if signal >= 60 {
+                    matched = returnRate > 0
+                } else if signal < 40 {
+                    matched = returnRate < 0
+                } else {
+                    matched = abs(returnRate) <= 0.3
+                }
+                samples += 1
+                if matched { correct += 1 }
+            }
+            let accuracy = samples == 0 ? nil : Double(correct) / Double(samples) * 100
+            return AccuracyMetric(horizon: horizon, accuracy: accuracy, samples: samples)
+        }
+    }
+}
+
+enum InterestRateUnit: String {
+    case percent
+    case percentagePoint = "percentage_point"
+    case basisPoint = "basis_point"
+
+    func basisPoints(_ value: Double) -> Double {
+        switch self {
+        case .percent, .percentagePoint: value * 100
+        case .basisPoint: value
+        }
+    }
+}
+
+/// KOSPI 산출·확정 기준은 시스템 시간대와 무관하게 서울 시간으로 판정한다.
+enum KOSPITradingSessionPolicy {
+    static let timeZone = TimeZone(identifier: "Asia/Seoul")!
+
+    static var calendar: Calendar {
+        var value = Calendar(identifier: .gregorian)
+        value.locale = Locale(identifier: "en_US_POSIX")
+        value.timeZone = timeZone
+        return value
+    }
+
+    static func isWeekday(_ date: Date) -> Bool {
+        !calendar.isDateInWeekend(date)
+    }
+
+    static func marketClose(on date: Date) -> Date {
+        time(on: date, hour: 15, minute: 30)
+    }
+
+    static func finalizationCutoff(on date: Date) -> Date {
+        time(on: date, hour: 18, minute: 5)
+    }
+
+    static func isBeforeFinalizationCutoff(tradingDate: Date, now: Date) -> Bool {
+        calendar.isDate(tradingDate, inSameDayAs: now) && now < finalizationCutoff(on: tradingDate)
+    }
+
+    /// 지정 시각에 확정 대상이 되는 최신 거래일을 고른다.
+    static func targetDate(
+        availableTradingDates: [Date],
+        now: Date,
+        allRequiredCloseDataAvailableToday: Bool
+    ) -> Date? {
+        let today = calendar.startOfDay(for: now)
+        let dates = availableTradingDates
+            .filter(isWeekday)
+            .map { calendar.startOfDay(for: $0) }
+            .filter { $0 <= today }
+        let unique = Dictionary(grouping: dates, by: DateKey.make).compactMap { $0.value.first }.sorted()
+        let todayIsAvailable = unique.contains { calendar.isDate($0, inSameDayAs: today) }
+        if now >= finalizationCutoff(on: today), allRequiredCloseDataAvailableToday, todayIsAvailable {
+            return today
+        }
+        return unique.last { $0 < today }
+    }
+
+    private static func time(on date: Date, hour: Int, minute: Int) -> Date {
+        let day = calendar.dateComponents([.year, .month, .day], from: date)
+        return calendar.date(from: DateComponents(
+            timeZone: timeZone,
+            year: day.year,
+            month: day.month,
+            day: day.day,
+            hour: hour,
+            minute: minute
+        ))!
+    }
+}
+
+/// KOSPI 공포·탐욕지수의 거래일별 원자료다.
+/// 개별 종목 필터링과 52주 신고가·신저가 집계는 자료 제공 단계에서 완료되어야 한다.
+struct KOSPIFearGreedInput {
+    let timestamp: Date
+    let kospiClose: Double?
+    let newHighCount: Int?
+    let newLowCount: Int?
+    let eligibleKospiCount: Int?
+    let advances: Int?
+    let declines: Int?
+    let putOptionValue: Double?
+    let callOptionValue: Double?
+    let isOptionExpiration: Bool
+    let vkospi: Double?
+    let kospi200Close: Double?
+    let ktbTotalReturnIndex: Double?
+    let governmentBond3YYield: Double?
+    let corporateAA3YYield: Double?
+    let corporateBBB3YYield: Double?
+    let isIntraday: Bool
+    let governmentBond3YYieldUnit: InterestRateUnit
+    let corporateAA3YYieldUnit: InterestRateUnit
+    let corporateBBB3YYieldUnit: InterestRateUnit
+    let dataSource: String
+    let dataCutoffAt: Date?
+
+    init(
+        timestamp: Date,
+        kospiClose: Double?,
+        newHighCount: Int?,
+        newLowCount: Int?,
+        eligibleKospiCount: Int?,
+        advances: Int?,
+        declines: Int?,
+        putOptionValue: Double?,
+        callOptionValue: Double?,
+        isOptionExpiration: Bool,
+        vkospi: Double?,
+        kospi200Close: Double?,
+        ktbTotalReturnIndex: Double?,
+        governmentBond3YYield: Double?,
+        corporateAA3YYield: Double?,
+        corporateBBB3YYield: Double?,
+        isIntraday: Bool,
+        governmentBond3YYieldUnit: InterestRateUnit = .percent,
+        corporateAA3YYieldUnit: InterestRateUnit = .percent,
+        corporateBBB3YYieldUnit: InterestRateUnit = .percent,
+        dataSource: String = "산출 원자료 가져오기",
+        dataCutoffAt: Date? = nil
+    ) {
+        self.timestamp = timestamp
+        self.kospiClose = kospiClose
+        self.newHighCount = newHighCount
+        self.newLowCount = newLowCount
+        self.eligibleKospiCount = eligibleKospiCount
+        self.advances = advances
+        self.declines = declines
+        self.putOptionValue = putOptionValue
+        self.callOptionValue = callOptionValue
+        self.isOptionExpiration = isOptionExpiration
+        self.vkospi = vkospi
+        self.kospi200Close = kospi200Close
+        self.ktbTotalReturnIndex = ktbTotalReturnIndex
+        self.governmentBond3YYield = governmentBond3YYield
+        self.corporateAA3YYield = corporateAA3YYield
+        self.corporateBBB3YYield = corporateBBB3YYield
+        self.isIntraday = isIntraday
+        self.governmentBond3YYieldUnit = governmentBond3YYieldUnit
+        self.corporateAA3YYieldUnit = corporateAA3YYieldUnit
+        self.corporateBBB3YYieldUnit = corporateBBB3YYieldUnit
+        self.dataSource = dataSource
+        self.dataCutoffAt = dataCutoffAt
+    }
+}
+
+struct KOSPIFearGreedResult {
+    let timestamp: Date
+    let score: Double?
+    let scoreBeforeRounding: Double?
+    let components: [ComponentMetric]
+    let status: FearGreedCalculationStatus
+    let missingComponentCount: Int
+    let calculatedAt: Date
+    let dataCutoffAt: Date
+}
+
+struct KOSPIFearGreedComponentAudit: Codable {
+    let rawValue: Double?
+    let percentile: Double?
+    let score: Double?
+    let sourceDate: String
+    let source: String
+}
+
+struct KOSPIFearGreedAuditLog: Codable {
+    let targetDate: String
+    let calculationStatus: String
+    let calculationTimestampKST: String
+    let kospiClose: Double?
+    let components: [String: KOSPIFearGreedComponentAudit]
+    let scoreBeforeRounding: Double?
+    let scoreAfterRounding: Double?
+}
+
+/// KOSPI 공포·탐욕지수 정식 산출식을 구현한다.
+enum KOSPIFearGreedEngine {
+    static let comparisonTradingDays = 252 * 5
+    static let componentWeight = 1.0 / 7.0
+
+    private struct RawMetric {
+        let value: Double
+        let sourceDate: String
+        let source: String
+    }
+
+    private static let componentNames = [
+        "S1 시장 모멘텀", "S2 주가 강세", "S3 시장 폭", "S4 풋·콜 옵션 심리",
+        "S5 시장 변동성", "S6 안전자산 수요", "S7 신용위험 선호"
+    ]
+    private static let componentSourceOrganizations = [
+        "한국거래소", "한국거래소", "한국거래소", "한국거래소",
+        "한국거래소", "한국거래소", "한국은행"
+    ]
+
+    static func averageRankPercentile(current: Double, comparisonSet: [Double]) -> Double? {
+        let values = comparisonSet.filter(\.isFinite)
+        guard current.isFinite, !values.isEmpty, values.contains(current) else { return nil }
+        let lowerCount = values.reduce(into: 0) { if $1 < current { $0 += 1 } }
+        let equalCount = values.reduce(into: 0) { if $1 == current { $0 += 1 } }
+        guard equalCount > 0 else { return nil }
+        let averageRank = Double(lowerCount) + (Double(equalCount) + 1) / 2
+        return IndicatorEngine.clamped((averageRank - 0.5) / Double(values.count) * 100)
+    }
+
+    static func equalWeightRawScore(_ scores: [Double]) -> Double? {
+        guard scores.count == 7, scores.allSatisfy(\.isFinite) else { return nil }
+        let sum = scores.reduce(Decimal.zero) { partial, score in
+            partial + (Decimal(string: String(score), locale: Locale(identifier: "en_US_POSIX")) ?? 0)
+        }
+        return NSDecimalNumber(decimal: sum / Decimal(7)).doubleValue
+    }
+
+    /// 저장·표시할 최종 점수는 Decimal 반올림(.5 올림)을 한 번만 적용한다.
+    static func equalWeightScore(_ scores: [Double]) -> Double? {
+        equalWeightRawScore(scores).map { roundHalfUp($0, scale: 1) }
+    }
+
+    static func roundHalfUp(_ value: Double, scale: Int) -> Double {
+        guard value.isFinite else { return value }
+        var source = Decimal(string: String(value), locale: Locale(identifier: "en_US_POSIX")) ?? 0
+        var rounded = Decimal()
+        NSDecimalRound(&rounded, &source, scale, .plain)
+        return NSDecimalNumber(decimal: rounded).doubleValue
+    }
+
+    static func calculate(_ inputs: [KOSPIFearGreedInput], now: Date = .now) -> [KOSPIFearGreedResult] {
+        let ordered = deduplicatedTradingInputs(inputs)
+        guard !ordered.isEmpty else { return [] }
+
+        let kospiCloses = ordered.map(\.kospiClose)
+        let vkospiValues = ordered.map(\.vkospi)
+        let ktbIndexes = ordered.map(\.ktbTotalReturnIndex)
+        let pcrValues = ordered.map { input -> Double? in
+            guard let put = input.putOptionValue, let call = input.callOptionValue,
+                  put.isFinite, call.isFinite, call > 0 else { return nil }
+            return put / call
+        }
+        var rawSeries = Array(
+            repeating: Array<RawMetric?>(repeating: nil, count: ordered.count),
+            count: componentNames.count
+        )
+
+        for index in ordered.indices {
+            let input = ordered[index]
+            let sourceDate = DateKey.make(input.timestamp)
+            func metric(_ value: Double, componentIndex: Int) -> RawMetric {
+                RawMetric(
+                    value: value,
+                    sourceDate: sourceDate,
+                    source: componentSourceOrganizations[componentIndex]
+                )
+            }
+
+            if let average = movingAverage(kospiCloses, through: index, count: 125),
+               let close = input.kospiClose, close.isFinite, average != 0 {
+                rawSeries[0][index] = metric(close / average, componentIndex: 0)
+            }
+
+            if let highs = input.newHighCount, let lows = input.newLowCount,
+               let eligible = input.eligibleKospiCount, eligible > 0 {
+                rawSeries[1][index] = metric(Double(highs - lows) / Double(eligible), componentIndex: 1)
+            }
+
+            if let advances = input.advances, let declines = input.declines, advances + declines > 0 {
+                rawSeries[2][index] = metric(Double(advances) / Double(advances + declines), componentIndex: 2)
+            }
+
+            if let pcr5 = movingAverage(pcrValues, through: index, count: 5) {
+                rawSeries[3][index] = metric(pcr5, componentIndex: 3)
+            }
+
+            if let vkospiAverage = movingAverage(vkospiValues, through: index, count: 50),
+               let vkospi = input.vkospi, vkospi.isFinite, vkospiAverage != 0 {
+                rawSeries[4][index] = metric(vkospi / vkospiAverage, componentIndex: 4)
+            }
+
+            if index >= 20,
+               let kospi = input.kospiClose, let pastKospi = kospiCloses[index - 20], pastKospi != 0,
+               let ktb = ktbIndexes[index], let pastKTB = ktbIndexes[index - 20], pastKTB != 0 {
+                rawSeries[5][index] = metric(
+                    (kospi / pastKospi - 1) - (ktb / pastKTB - 1),
+                    componentIndex: 5
+                )
+            }
+
+            if let government = input.governmentBond3YYield,
+               let aa = input.corporateAA3YYield,
+               let bbb = input.corporateBBB3YYield {
+                let governmentBP = input.governmentBond3YYieldUnit.basisPoints(government)
+                let aaBP = input.corporateAA3YYieldUnit.basisPoints(aa)
+                let bbbBP = input.corporateBBB3YYieldUnit.basisPoints(bbb)
+                let spreadAA = aaBP - governmentBP
+                let spreadBBBAA = bbbBP - aaBP
+                rawSeries[6][index] = metric(0.5 * spreadAA + 0.5 * spreadBBBAA, componentIndex: 6)
+            }
+        }
+
+        var results: [KOSPIFearGreedResult] = []
+        for index in ordered.indices {
+            let input = ordered[index]
+            let cutoff = input.dataCutoffAt ?? KOSPITradingSessionPolicy.marketClose(on: input.timestamp)
+            let components = componentNames.indices.map { componentIndex -> ComponentMetric? in
+                guard let raw = rawSeries[componentIndex][index],
+                      let percentile = percentile(for: raw, at: index, series: rawSeries[componentIndex]) else {
+                    return nil
+                }
+                let isFearType = [3, 4, 6].contains(componentIndex)
+                let score = isFearType ? 100 - percentile : percentile
+                return ComponentMetric(
+                    name: componentNames[componentIndex],
+                    score: IndicatorEngine.clamped(score),
+                    weight: componentWeight,
+                    rawValue: raw.value,
+                    percentile: percentile,
+                    sourceDate: raw.sourceDate,
+                    source: raw.source
+                )
+            }
+
+            let missing = components.indices.filter { components[$0] == nil }
+            let temporalIntraday = input.isIntraday
+                || input.timestamp > now
+                || KOSPITradingSessionPolicy.isBeforeFinalizationCutoff(tradingDate: input.timestamp, now: now)
+            if !missing.isEmpty {
+                let result = KOSPIFearGreedResult(
+                    timestamp: input.timestamp,
+                    score: nil,
+                    scoreBeforeRounding: nil,
+                    components: components.compactMap { $0 },
+                    status: temporalIntraday ? .provisionalIntraday : .provisionalMissingData,
+                    missingComponentCount: missing.count,
+                    calculatedAt: now,
+                    dataCutoffAt: cutoff
+                )
+                results.append(result)
+                continue
+            }
+
+            let completed = components.compactMap { $0 }
+            let scoreBeforeRounding = equalWeightRawScore(completed.map(\.score))
+            let score = scoreBeforeRounding.map { roundHalfUp($0, scale: 1) }
+            let status: FearGreedCalculationStatus
+            if temporalIntraday {
+                status = .provisionalIntraday
+            } else if score == nil {
+                status = .provisionalMissingData
+            } else {
+                status = .final
+            }
+            let result = KOSPIFearGreedResult(
+                timestamp: input.timestamp,
+                score: score,
+                scoreBeforeRounding: scoreBeforeRounding,
+                components: completed,
+                status: status,
+                missingComponentCount: missing.count,
+                calculatedAt: now,
+                dataCutoffAt: cutoff
+            )
+            results.append(result)
+        }
+        return results
+    }
+
+    static func auditLogData(result: KOSPIFearGreedResult, input: KOSPIFearGreedInput) -> Data? {
+        let metrics = Dictionary(uniqueKeysWithValues: result.components.map { metric in
+            let code = String(metric.name.prefix(2)).trimmingCharacters(in: .whitespaces)
+            return (code, KOSPIFearGreedComponentAudit(
+                rawValue: metric.rawValue,
+                percentile: metric.percentile,
+                score: metric.score,
+                sourceDate: metric.sourceDate ?? DateKey.make(result.timestamp),
+                source: metric.source ?? input.dataSource
+            ))
+        })
+        let log = KOSPIFearGreedAuditLog(
+            targetDate: DateKey.make(result.timestamp),
+            calculationStatus: result.status.rawValue,
+            calculationTimestampKST: kstTimestamp(result.calculatedAt),
+            kospiClose: input.kospiClose,
+            components: metrics,
+            scoreBeforeRounding: result.scoreBeforeRounding,
+            scoreAfterRounding: result.score
+        )
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return try? encoder.encode(log)
+    }
+
+    private static func percentile(for current: RawMetric, at index: Int, series: [RawMetric?]) -> Double? {
+        guard index >= comparisonTradingDays - 1 else { return nil }
+        let start = index - comparisonTradingDays + 1
+        guard series[0...start].contains(where: { $0 != nil }) else { return nil }
+        // 결측 원지표는 N과 순위 계산에서 제외하되, 비교 기간은 1,260거래일로 고정한다.
+        let values = series[start...index].compactMap { $0?.value }
+        return averageRankPercentile(current: current.value, comparisonSet: values)
+    }
+
+    private static func deduplicatedTradingInputs(_ inputs: [KOSPIFearGreedInput]) -> [KOSPIFearGreedInput] {
+        var byDay: [String: KOSPIFearGreedInput] = [:]
+        for input in inputs where KOSPITradingSessionPolicy.isWeekday(input.timestamp) {
+            let key = DateKey.make(input.timestamp)
+            guard let existing = byDay[key] else {
+                byDay[key] = input
+                continue
+            }
+            if (existing.isIntraday && !input.isIntraday) || input.timestamp > existing.timestamp {
+                byDay[key] = input
+            }
+        }
+        return byDay.values.sorted { $0.timestamp < $1.timestamp }
+    }
+
+    private static func movingAverage(_ values: [Double?], through index: Int, count: Int) -> Double? {
+        guard count > 0, index >= count - 1 else { return nil }
+        let window = values[(index - count + 1)...index].compactMap { value -> Double? in
+            guard let value, value.isFinite else { return nil }
+            return value
+        }
+        guard window.count == count else { return nil }
+        return window.reduce(0, +) / Double(count)
+    }
+
+    private static func kstTimestamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = KOSPITradingSessionPolicy.timeZone
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
+    }
+}

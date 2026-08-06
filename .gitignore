@@ -1,0 +1,10 @@
+.DS_Store
+DerivedData/
+.build/
+build/
+dist/
+xcuserdata/
+*.xcuserstate
+*.xccheckout
+*.moved-aside
+data/playwright_profile/

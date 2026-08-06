@@ -1,0 +1,2 @@
+date,human_raw_score,human_score,confidence,fear_greed_score,kospi_open,kospi_high,kospi_low,kospi_close,post_count,positive_ratio,neutral_ratio,negative_ratio,data_source
+2026-08-01,72,28,81,76,3102.10,3135.80,3096.20,3120.45,1540,64,21,15,내 집계 파이프라인

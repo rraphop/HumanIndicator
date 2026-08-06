@@ -1,0 +1,497 @@
+import SwiftUI
+import Charts
+import UniformTypeIdentifiers
+
+private final class FearGreedExportState: ObservableObject {
+    @Published var exporting = false
+    @Published var document = MarketExportDocument(data: Data())
+    @Published var type: UTType = .commaSeparatedText
+    @Published var name = "kospi_fear_greed"
+}
+
+private struct FearGreedFormulaSummary: Identifiable {
+    let id: String
+    let name: String
+    let formula: String
+    let isInverted: Bool
+    let sourceOrganization: String
+}
+
+struct FearGreedView: View {
+    let snapshots: [MarketSnapshot]
+    @EnvironmentObject private var viewModel: AppViewModel
+    @EnvironmentObject private var store: SnapshotStore
+    @AppStorage("fgiUseRawAPI") private var useRawAPI = false
+    @AppStorage("fgiRawAPIEndpoint") private var rawAPIEndpoint = ""
+    @AppStorage("fgiEnablePlaywright") private var enablePlaywright = false
+    @AppStorage("fgiForceRecalculation") private var forceRecalculation = false
+    @StateObject private var exportState = FearGreedExportState()
+    @State private var hoveredHistoryDate: Date?
+    @State private var showingFormulaSummary = false
+    @State private var historyVisibleDays = 60.0
+    @State private var historyScrollPosition = Date.now
+    @State private var historyMagnificationStartDays: Double?
+    @State private var historyDragStartPosition: Date?
+    @State private var didInitializeHistoryViewport = false
+
+    private var current: MarketSnapshot? { IndicatorEngine.preferredFearGreedSnapshot(in: snapshots) }
+    private var changes: FearGreedChange { IndicatorEngine.fearGreedChanges(in: snapshots) }
+    private let formulaSummaries = [
+        FearGreedFormulaSummary(id: "S1", name: "시장 모멘텀", formula: "KOSPI 종가 ÷ 125일 이동평균", isInverted: false, sourceOrganization: "한국거래소"),
+        FearGreedFormulaSummary(id: "S2", name: "주가 강세", formula: "(52주 신고가 종목 수 − 신저가 종목 수) ÷ 유효 종목 수", isInverted: false, sourceOrganization: "한국거래소"),
+        FearGreedFormulaSummary(id: "S3", name: "시장 폭", formula: "상승 종목 수 ÷ (상승 종목 수 + 하락 종목 수)", isInverted: false, sourceOrganization: "한국거래소"),
+        FearGreedFormulaSummary(id: "S4", name: "풋·콜 옵션 심리", formula: "(풋옵션 거래대금 ÷ 콜옵션 거래대금)의 5일 평균", isInverted: true, sourceOrganization: "한국거래소"),
+        FearGreedFormulaSummary(id: "S5", name: "시장 변동성", formula: "VKOSPI ÷ VKOSPI 50일 평균", isInverted: true, sourceOrganization: "한국거래소"),
+        FearGreedFormulaSummary(id: "S6", name: "안전자산 수요", formula: "KOSPI 20일 수익률 − 국고채 총수익지수 20일 수익률", isInverted: false, sourceOrganization: "한국거래소"),
+        FearGreedFormulaSummary(id: "S7", name: "신용위험 선호", formula: "0.5 × (회사채 AA− 3년물 − 국고채 3년물) + 0.5 × (회사채 BBB− 3년물 − 회사채 AA− 3년물)", isInverted: true, sourceOrganization: "한국은행")
+    ]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                header
+                if let message = viewModel.statusMessage {
+                    StatusBanner(message: message, isError: viewModel.statusIsError)
+                }
+                if let current, let score = current.fearGreedScore {
+                    topCards(current, score: score)
+                    changeSection
+                    historySection
+                    combinedSection
+                    componentSection(current)
+                    sourceSection(current)
+                } else {
+                    EmptyDataView(title: "공포·탐욕 데이터가 없습니다", message: "KRX 인증키를 저장했다면 ‘지수계산’을 누르세요. 최초 5년 이력이 필요하면 데이터 관리에서 ‘최근 5년 원자료 초기 구축’을 실행하세요. CSV 가져오기는 선택 기능입니다.")
+                }
+            }
+            .padding(24)
+        }
+        .navigationTitle("KOSPI 공포·탐욕")
+        .fileExporter(isPresented: $exportState.exporting, document: exportState.document,
+                      contentType: exportState.type, defaultFilename: exportState.name) { _ in }
+    }
+
+    private var header: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("KOSPI 공포·탐욕").font(.largeTitle.bold())
+                Text("0은 극도의 공포, 100은 극도의 탐욕입니다.").foregroundStyle(.secondary)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 8) {
+                HStack(spacing: 10) {
+                    Menu("내보내기", systemImage: "square.and.arrow.up") {
+                        Button("CSV") { beginExport(.commaSeparatedText) }
+                        Button("JSON") { beginExport(.json) }
+                    }
+                    Button("지수계산", systemImage: "function") {
+                        Task {
+                            await viewModel.calculateFearGreedIndex(
+                                force: forceRecalculation,
+                                useRawAPI: useRawAPI,
+                                rawAPIEndpoint: rawAPIEndpoint,
+                                enablePlaywright: enablePlaywright,
+                                into: store
+                            )
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.isWorking || viewModel.isCheckingKRXOpenAPI)
+                }
+                if viewModel.isCalculatingFGI || viewModel.fgiProgress > 0 {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text(viewModel.fgiPhase).lineLimit(1)
+                            Spacer()
+                            Text("\(Int((viewModel.fgiProgress * 100).rounded()))%")
+                                .monospacedDigit()
+                        }
+                        .font(.caption.weight(.semibold))
+                        ProgressView(value: viewModel.fgiProgress, total: 1)
+                            .progressViewStyle(.linear)
+                        if !viewModel.fgiProgressDetail.isEmpty {
+                            Text(viewModel.fgiProgressDetail)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(width: 280)
+                } else if viewModel.isWorking {
+                    ProgressView().controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private func topCards(_ snapshot: MarketSnapshot, score: Double) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 14)], spacing: 14) {
+            MetricCard("현재 지수", icon: "speedometer") {
+                ScoreValue(value: score, suffix: "/100")
+            }
+            MetricCard("현재 구간", icon: FearGreedBand.from(score: score).icon) {
+                Label(FearGreedBand.from(score: score).rawValue, systemImage: FearGreedBand.from(score: score).icon)
+                    .font(.title2.bold())
+                Text("색상 외 텍스트·아이콘 병기").font(.caption).foregroundStyle(.secondary)
+            }
+            MetricCard("마지막 갱신", icon: "clock.arrow.circlepath") {
+                Text(snapshot.timestamp.koreanTimestamp).font(.headline)
+                if let status = snapshot.fearGreedStatus {
+                    Label(status.displayName, systemImage: status == .final ? "checkmark.seal.fill" : "clock.badge.exclamationmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(status == .final ? .green : .orange)
+                }
+                if IndicatorEngine.isDelayed(snapshot.timestamp) { DelayedBadge() }
+            }
+        }
+    }
+
+    private var changeSection: some View {
+        SectionCard("기간별 변화") {
+            HStack(spacing: 12) {
+                changeTile("일간", changes.daily)
+                changeTile("주간", changes.weekly)
+                changeTile("월간", changes.monthly)
+            }
+        }
+    }
+
+    private func changeTile(_ title: String, _ value: Double?) -> some View {
+        VStack(spacing: 7) {
+            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+            Text(value.map(\.signedChange) ?? "—")
+                .font(.system(size: 27, weight: .bold, design: .rounded))
+                .foregroundStyle((value ?? 0) > 0 ? .orange : (value ?? 0) < 0 ? .blue : .primary)
+            Text("포인트").font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity).padding(14)
+        .background(.background, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var historySection: some View {
+        let history = IndicatorEngine.finalFearGreedSnapshots(in: snapshots)
+        let hoveredSnapshot = hoveredHistoryDate.flatMap { date in
+            history.first { $0.timestamp == date }
+        }
+        let totalDays = historyTotalDays(history)
+        let visibleDays = min(historyVisibleDays, totalDays)
+        return SectionCard("전체 이력", subtitle: "마우스 오버로 값 확인 · 차트를 좌우로 드래그하거나 두 손가락으로 가로 스크롤 · 핀치 또는 버튼으로 확대·축소") {
+            HStack(spacing: 8) {
+                Label("표시 기간 \(Int(visibleDays.rounded()))일", systemImage: "calendar.day.timeline.leading")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("확대", systemImage: "plus.magnifyingglass") {
+                    zoomHistory(by: 0.6, history: history)
+                }
+                .disabled(visibleDays <= min(7, totalDays))
+                Button("축소", systemImage: "minus.magnifyingglass") {
+                    zoomHistory(by: 1.6, history: history)
+                }
+                .disabled(visibleDays >= totalDays)
+                Button("전체 보기", systemImage: "arrow.up.left.and.arrow.down.right") {
+                    showAllHistory(history)
+                }
+                .disabled(visibleDays >= totalDays)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            GeometryReader { geometry in
+                Chart {
+                    ForEach(history, id: \.dayKey) { snapshot in
+                        if let score = snapshot.fearGreedScore {
+                            AreaMark(x: .value("날짜", snapshot.timestamp), yStart: .value("최소", 0), yEnd: .value("지수", score))
+                                .foregroundStyle(.linearGradient(colors: [.orange.opacity(0.4), .orange.opacity(0.03)], startPoint: .top, endPoint: .bottom))
+                            LineMark(x: .value("날짜", snapshot.timestamp), y: .value("지수", score))
+                                .foregroundStyle(.orange).interpolationMethod(.catmullRom)
+                            PointMark(x: .value("날짜", snapshot.timestamp), y: .value("지수", score))
+                                .foregroundStyle(.orange.opacity(0.75))
+                                .symbolSize(history.count > 90 ? 12 : 24)
+                        }
+                    }
+                    ForEach(hoveredSnapshot.map { [$0] } ?? [], id: \.dayKey) { snapshot in
+                        if let score = snapshot.fearGreedScore {
+                            RuleMark(x: .value("선택 날짜", snapshot.timestamp))
+                                .foregroundStyle(.secondary.opacity(0.5))
+                                .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                            PointMark(x: .value("선택 날짜", snapshot.timestamp), y: .value("지수", score))
+                                .foregroundStyle(.orange)
+                                .symbolSize(105)
+                                .annotation(
+                                    position: score > 72 ? .bottom : .top,
+                                    spacing: 8,
+                                    overflowResolution: AnnotationOverflowResolution(x: .fit(to: .chart), y: .fit(to: .chart))
+                                ) {
+                                    ChartDateTooltip(
+                                        date: snapshot.timestamp,
+                                        values: [ChartTooltipValue(name: "공포·탐욕", value: score, color: .orange)]
+                                    )
+                                }
+                        }
+                    }
+                }
+                .chartYScale(domain: 0...100)
+                .chartYAxis { AxisMarks(values: [0, 25, 45, 55, 75, 100]) }
+                .chartScrollableAxes(.horizontal)
+                .chartXVisibleDomain(length: visibleDays * 86_400)
+                .chartScrollPosition(x: $historyScrollPosition)
+                .chartDateHover(dates: history.map(\.timestamp), selection: $hoveredHistoryDate)
+                .contentShape(Rectangle())
+                .simultaneousGesture(historyDragGesture(history: history, plotWidth: geometry.size.width))
+                .background {
+                    HorizontalScrollEventMonitor { delta in
+                        scrollHistory(by: delta, plotWidth: geometry.size.width, history: history)
+                    }
+                }
+                .simultaneousGesture(historyMagnificationGesture(history: history))
+            }
+            .frame(height: 300)
+            .onAppear { initializeHistoryViewportIfNeeded(history) }
+        }
+    }
+
+    private func historyTotalDays(_ history: [MarketSnapshot]) -> Double {
+        guard let first = history.first?.timestamp, let last = history.last?.timestamp else { return 7 }
+        return max(7, ceil(last.timeIntervalSince(first) / 86_400) + 1)
+    }
+
+    private func initializeHistoryViewportIfNeeded(_ history: [MarketSnapshot]) {
+        guard !didInitializeHistoryViewport, let first = history.first?.timestamp,
+              let last = history.last?.timestamp else { return }
+        let totalDays = historyTotalDays(history)
+        historyVisibleDays = min(60, totalDays)
+        historyScrollPosition = max(first, last.addingTimeInterval(-historyVisibleDays * 86_400))
+        didInitializeHistoryViewport = true
+    }
+
+    private func zoomHistory(by factor: Double, history: [MarketSnapshot]) {
+        guard let first = history.first?.timestamp, let last = history.last?.timestamp else { return }
+        let totalDays = historyTotalDays(history)
+        let oldDays = min(historyVisibleDays, totalDays)
+        let newDays = min(totalDays, max(min(7, totalDays), oldDays * factor))
+        let center = historyScrollPosition.addingTimeInterval(oldDays * 86_400 / 2)
+        let proposedStart = center.addingTimeInterval(-newDays * 86_400 / 2)
+        let latestStart = max(first, last.addingTimeInterval(-newDays * 86_400))
+        historyScrollPosition = min(max(first, proposedStart), latestStart)
+        historyVisibleDays = newDays
+    }
+
+    private func showAllHistory(_ history: [MarketSnapshot]) {
+        guard let first = history.first?.timestamp else { return }
+        historyVisibleDays = historyTotalDays(history)
+        historyScrollPosition = first
+    }
+
+    private func historyMagnificationGesture(history: [MarketSnapshot]) -> some Gesture {
+        MagnificationGesture()
+            .onChanged { magnification in
+                let totalDays = historyTotalDays(history)
+                if historyMagnificationStartDays == nil {
+                    historyMagnificationStartDays = min(historyVisibleDays, totalDays)
+                }
+                guard let startDays = historyMagnificationStartDays else { return }
+                historyVisibleDays = min(totalDays, max(min(7, totalDays), startDays / magnification))
+            }
+            .onEnded { _ in historyMagnificationStartDays = nil }
+    }
+
+    private func historyDragGesture(history: [MarketSnapshot], plotWidth: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 3, coordinateSpace: .local)
+            .onChanged { value in
+                let totalDays = historyTotalDays(history)
+                let visibleDays = min(historyVisibleDays, totalDays)
+                guard visibleDays < totalDays else { return }
+
+                if historyDragStartPosition == nil {
+                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                    historyDragStartPosition = historyScrollPosition
+                    hoveredHistoryDate = nil
+                }
+                guard let startPosition = historyDragStartPosition else { return }
+
+                let dayOffset = -Double(value.translation.width / max(plotWidth, 1)) * visibleDays
+                historyScrollPosition = clampedHistoryScrollPosition(
+                    startPosition.addingTimeInterval(dayOffset * 86_400),
+                    visibleDays: visibleDays,
+                    history: history
+                )
+            }
+            .onEnded { value in
+                guard let startPosition = historyDragStartPosition else { return }
+                let totalDays = historyTotalDays(history)
+                let visibleDays = min(historyVisibleDays, totalDays)
+                let dayOffset = -Double(value.predictedEndTranslation.width / max(plotWidth, 1)) * visibleDays
+                let destination = clampedHistoryScrollPosition(
+                    startPosition.addingTimeInterval(dayOffset * 86_400),
+                    visibleDays: visibleDays,
+                    history: history
+                )
+                historyDragStartPosition = nil
+                withAnimation(.easeOut(duration: 0.22)) {
+                    historyScrollPosition = destination
+                }
+            }
+    }
+
+    private func scrollHistory(by horizontalDelta: CGFloat, plotWidth: CGFloat,
+                               history: [MarketSnapshot]) {
+        let totalDays = historyTotalDays(history)
+        let visibleDays = min(historyVisibleDays, totalDays)
+        guard visibleDays < totalDays else { return }
+
+        let dayOffset = -Double(horizontalDelta / max(plotWidth, 1)) * visibleDays
+        hoveredHistoryDate = nil
+        historyScrollPosition = clampedHistoryScrollPosition(
+            historyScrollPosition.addingTimeInterval(dayOffset * 86_400),
+            visibleDays: visibleDays,
+            history: history
+        )
+    }
+
+    private func clampedHistoryScrollPosition(_ position: Date, visibleDays: Double,
+                                              history: [MarketSnapshot]) -> Date {
+        guard let first = history.first?.timestamp, let last = history.last?.timestamp else {
+            return position
+        }
+        let latestStart = max(first, last.addingTimeInterval(-visibleDays * 86_400))
+        return min(max(first, position), latestStart)
+    }
+
+    private var combinedSection: some View {
+        let ordered = snapshots.sorted { $0.timestamp < $1.timestamp }
+        let points = ordered.map { snapshot in
+            MarketOverlayPoint(date: snapshot.timestamp,
+                               sentiment: snapshot.fearGreedStatus == .final ? snapshot.fearGreedScore : nil,
+                               kospiOpen: snapshot.kospiOpen, kospiHigh: snapshot.kospiHigh,
+                               kospiLow: snapshot.kospiLow, kospiClose: snapshot.kospiClose)
+        }
+        return SectionCard("공포·탐욕과 KOSPI", subtitle: "좌측: 공포·탐욕 0~100 · 우측: 실제 KOSPI 가격 · 선과 OHLC를 각각 마우스 오버") {
+            DualAxisCandlestickChart(points: points, sentimentName: "공포·탐욕", sentimentColor: .orange)
+        }
+    }
+
+    private func componentSection(_ snapshot: MarketSnapshot) -> some View {
+        SectionCard("세부 구성요소", subtitle: "S1~S7을 각각 1/7 동일가중해 최종 지수를 산출") {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showingFormulaSummary.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Label(showingFormulaSummary ? "계산식 접기" : "계산식 보기", systemImage: "function")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Image(systemName: "chevron.down")
+                        .font(.caption.bold())
+                        .rotationEffect(.degrees(showingFormulaSummary ? 180 : 0))
+                }
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(showingFormulaSummary ? "펼쳐짐" : "접힘")
+
+            if showingFormulaSummary {
+                formulaSummary
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+            if snapshot.components.isEmpty {
+                Text("원본 데이터에 구성요소가 없습니다.").foregroundStyle(.secondary)
+            } else {
+                Chart(snapshot.components) { metric in
+                    BarMark(x: .value("점수", metric.score), y: .value("구성요소", metric.name))
+                        .foregroundStyle(.orange.gradient)
+                        .annotation(position: .trailing) {
+                            Text(metric.weight.map { "\(Int(metric.score))점 · 가중치 \(Int($0 * ($0 <= 1 ? 100 : 1)))%" } ?? "\(Int(metric.score))점")
+                                .font(.caption2)
+                        }
+                }
+                .chartXScale(domain: 0...100)
+                .frame(height: max(180, CGFloat(snapshot.components.count * 38)))
+                let notes = snapshot.components.filter { $0.note != nil }
+                if !notes.isEmpty {
+                    Divider()
+                    ForEach(notes) { metric in
+                        Text("\(metric.name): \(metric.note ?? "")")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private var formulaSummary: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("공포·탐욕지수 계산식 요약", systemImage: "function")
+                .font(.subheadline.bold())
+
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(formulaSummaries) { item in
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(item.id)
+                            .font(.caption.bold().monospaced())
+                            .foregroundStyle(.orange)
+                            .frame(width: 24, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(item.name).font(.caption.weight(.semibold))
+                                if item.isInverted {
+                                    Text("역산")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(.orange.opacity(0.12), in: Capsule())
+                                }
+                            }
+                            Text(item.formula)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+            Text("백분위 P = (평균순위 − 0.5) ÷ 1,260 × 100. 각 원지표를 최근 1,260거래일의 P(0~100)로 변환하고, 동순위는 평균순위를 사용합니다.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("S1·S2·S3·S6은 P, 공포형 지표인 S4·S5·S7은 100 − P를 점수로 사용합니다.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("최종 지수 = (S1 + S2 + S3 + S4 + S5 + S6 + S7) ÷ 7")
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+        }
+        .padding(14)
+        .background(.orange.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(.orange.opacity(0.18), lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func sourceSection(_ snapshot: MarketSnapshot) -> some View {
+        SectionCard("데이터 출처", subtitle: "S1~S7 산출 원자료 제공기관") {
+            ForEach(formulaSummaries) { item in
+                LabeledContent("\(item.id) \(item.name)", value: item.sourceOrganization)
+            }
+            Divider()
+            LabeledContent("기준 시각", value: snapshot.timestamp.koreanTimestamp)
+            LabeledContent("로컬 반영 시각", value: snapshot.importedAt.koreanTimestamp)
+        }
+    }
+
+    private func beginExport(_ type: UTType) {
+        exportState.type = type
+        exportState.name = type == .json ? "kospi_fear_greed.json" : "kospi_fear_greed.csv"
+        exportState.document = MarketExportDocument(data: type == .json ? ExportService.json(snapshots) : ExportService.csv(snapshots))
+        exportState.exporting = true
+    }
+}

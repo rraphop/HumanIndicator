@@ -1,0 +1,66 @@
+{
+  "target_date": "2026-08-04",
+  "calculation_status": "final",
+  "calculation_timestamp_kst": "2026-08-05T13:54:49+09:00",
+  "data_cutoff_at": "2026-08-04T15:30:00+09:00",
+  "kospi_close": 6358.95,
+  "components": {
+    "S1": {
+      "raw_value": null,
+      "percentile": 53,
+      "score": 53,
+      "source_date": "2026-08-04",
+      "source": "한국거래소"
+    },
+    "S2": {
+      "raw_value": null,
+      "percentile": 27,
+      "score": 27,
+      "source_date": "2026-08-04",
+      "source": "한국거래소"
+    },
+    "S3": {
+      "raw_value": null,
+      "percentile": 94,
+      "score": 94,
+      "source_date": "2026-08-04",
+      "source": "한국거래소"
+    },
+    "S4": {
+      "raw_value": null,
+      "percentile": 90,
+      "score": 10,
+      "source_date": "2026-08-04",
+      "source": "한국거래소"
+    },
+    "S5": {
+      "raw_value": null,
+      "percentile": 95,
+      "score": 5,
+      "source_date": "2026-08-04",
+      "source": "한국거래소"
+    },
+    "S6": {
+      "raw_value": null,
+      "percentile": 6,
+      "score": 6,
+      "source_date": "2026-08-04",
+      "source": "한국거래소"
+    },
+    "S7": {
+      "raw_value": null,
+      "percentile": 73,
+      "score": 27,
+      "source_date": "2026-08-04",
+      "source": "한국은행"
+    }
+  },
+  "score_before_rounding": 31.714285714285715,
+  "score_after_rounding": 31.7,
+  "comparison_with_invalid_43_9_row": {
+    "old_components": [20.908347, 50.204583, 98.404255, 76.791531, 8.96072, 0.695581, 51.022913],
+    "new_components": [53, 27, 94, 10, 5, 6, 27],
+    "raw_values_available_for_independent_recollection": false,
+    "note": "S1-S6의 원자료 제공기관은 한국거래소, S7은 한국은행이다. 이 저장소에는 공식 5년 원시 시계열 전체가 없어 원자료가 없는 값은 임의로 만들지 않는다."
+  }
+}

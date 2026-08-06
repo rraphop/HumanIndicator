@@ -1,0 +1,3 @@
+/* 사용자에게 보이는 앱 이름과 Spotlight 검색 이름 */
+"CFBundleDisplayName" = "시장체온";
+"CFBundleName" = "시장체온";
