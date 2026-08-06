@@ -26,11 +26,22 @@ SIGNING_IDENTITY="${MARKET_TEMPERATURE_SIGNING_IDENTITY:-}"
 MARKET_NAME="시장체온"
 INSTALL_APP_NAME="$MARKET_NAME.app"
 APPLICATIONS_LINK_NAME="응용 프로그램"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
 
 if [[ -z "$PROJECT_ROOT" || "$PROJECT_ROOT" == "/" ]]; then
   print -u2 "안전하지 않은 프로젝트 경로입니다."
   exit 1
 fi
+
+# A run that was interrupted (or a DMG the user opened and never ejected)
+# leaves an installer volume mounted. Spotlight/Launch Services then show that
+# leftover copy of the app alongside the real /Applications install as a
+# duplicate search result. Clear any such leftovers before building a new one.
+for stale_mount in /Volumes/MarketTemperatureInstaller-*(N) "/Volumes/$VOLUME_NAME"; do
+  if [[ -d "$stale_mount" ]]; then
+    /usr/bin/hdiutil detach "$stale_mount" -force >/dev/null 2>&1 || true
+  fi
+done
 
 if [[ -z "$SIGNING_IDENTITY" ]]; then
   SIGNING_IDENTITY="$(/usr/bin/security find-identity -v -p codesigning | /usr/bin/awk '/"Developer ID Application:/ { print $2; exit }')"
@@ -48,6 +59,17 @@ cleanup_package_temp() {
 	if [[ -n "$ATTACHED_DEVICE" ]]; then
 		/usr/bin/hdiutil detach "$ATTACHED_DEVICE" -force >/dev/null 2>&1 || true
 	fi
+  # Deleting temp .app bundles from disk without telling Launch Services first
+  # leaves a phantom "Bundle node not found on disk" registration behind for
+  # each one (the intermediate xcodebuild product, the ditto'd $APP_PATH, and
+  # the staged DMG copy). Those pile up across repeated builds and can surface
+  # as extra, broken entries in Spotlight's application search. Unregister
+  # every bundle under this run's temp tree before removing it.
+  if [[ -d "$PACKAGE_TEMP" ]]; then
+    for bundle in "$PACKAGE_TEMP"/**/*.app(N/); do
+      "$LSREGISTER" -u "$bundle" >/dev/null 2>&1 || true
+    done
+  fi
   /bin/rm -rf "$PACKAGE_TEMP"
   /bin/rmdir "$PACKAGE_TEMP_ROOT" 2>/dev/null || true
 }
@@ -180,6 +202,10 @@ fi
 /usr/bin/osascript "$PROJECT_ROOT/Packaging/LayoutDMG.applescript" \
   "$MOUNT_DIR" "$INSTALL_APP_NAME" "$APPLICATIONS_LINK_NAME"
 /bin/sync
+# Finder briefly touching the mounted staging volume gets its copy of the app
+# registered with Launch Services. Unregister it before detaching so the
+# vanished mount doesn't linger as a phantom Spotlight search result.
+"$LSREGISTER" -u "$MOUNT_DIR/$INSTALL_APP_NAME" >/dev/null 2>&1 || true
 /usr/bin/hdiutil detach "$ATTACHED_DEVICE" >/dev/null
 ATTACHED_DEVICE=""
 /usr/bin/hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 \
