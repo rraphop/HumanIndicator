@@ -17,12 +17,12 @@ def weekday_dates_ending(target: date, count: int = 1384) -> list[date]:
     return list(reversed(values))
 
 
-def synthetic_history(target: date = date(2026, 8, 4)) -> list[CollectorRecord]:
+def synthetic_history(target: date = date(2026, 8, 4), count: int = 1384) -> list[CollectorRecord]:
     """Deterministic test-only history; it is never accepted as collected data."""
 
     retrieved = datetime(2026, 8, 4, 18, 10, tzinfo=SEOUL)
     records: list[CollectorRecord] = []
-    for index, day in enumerate(weekday_dates_ending(target)):
+    for index, day in enumerate(weekday_dates_ending(target, count=count)):
         kospi = Decimal("2000") + Decimal(index) * Decimal("0.7") + Decimal((index * 17) % 31) / Decimal(10)
         eligible = Decimal(760 + index % 9)
         advances = Decimal(250 + (index * 13) % 400)
