@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import json
+import os
 import tempfile
 import unittest
 import sqlite3
@@ -8,6 +10,7 @@ from contextlib import redirect_stdout
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 from collectors.base import CollectionBatch, CollectorError, CollectorRecord
 from services.pipeline import DailyFGIPipeline, PipelineOutcome
@@ -15,6 +18,7 @@ from services.raw_data_validator import REQUIRED_FIELDS, RawDataValidator
 from services.result_writer import ResultWriter
 from services.trading_calendar import SEOUL, TradingCalendar
 from tests.helpers import synthetic_history
+import scripts.run_kospi_fgi as run_module
 from scripts.run_kospi_fgi import (
     acquire_execution_lock,
     app_database_has_final,
@@ -256,6 +260,42 @@ class PipelineGuardTests(unittest.TestCase):
             second = acquire_execution_lock(Path(directory) / "job.lock")
             self.assertIsNone(second)
             first.close()
+
+    def test_rejected_duplicate_run_never_touches_the_progress_gauge(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory)
+            held = acquire_execution_lock(data_dir / "kospi_fgi_v2_1.lock")
+            self.addCleanup(held.close)
+            progress_file = data_dir / "fgi-progress-second-press.json"
+            argv = [
+                "run_kospi_fgi.py",
+                "--data-dir", str(data_dir),
+                "--progress-file", str(progress_file),
+            ]
+
+            with patch.object(run_module.sys, "argv", argv), redirect_stdout(io.StringIO()) as output:
+                exit_code = run_module.main()
+
+            self.assertEqual(exit_code, 3)
+            self.assertIn("already_running", output.getvalue())
+            self.assertFalse(
+                progress_file.exists(),
+                "중복 차단된 실행은 진행률을 써서 게이지를 100%로 만들면 안 됩니다.",
+            )
+
+    def test_active_run_file_publishes_pid_and_is_cleared_on_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            active = Path(directory) / run_module.ACTIVE_RUN_FILENAME
+            reporter = run_module.ProgressReporter(None)
+            reporter.publish_active_run(active)
+            reporter.report(0.42, "누락 거래일 계산", "110/262")
+
+            payload = json.loads(active.read_text(encoding="utf-8"))
+            self.assertEqual(payload["pid"], os.getpid())
+            self.assertAlmostEqual(payload["fraction"], 0.42)
+
+            reporter.clear_active_run()
+            self.assertFalse(active.exists())
 
     def test_manual_target_before_cutoff_uses_latest_completed_day(self) -> None:
         previous = date(2026, 8, 4)

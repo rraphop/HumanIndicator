@@ -23,6 +23,7 @@ struct HumanIndicatorApp: App {
                         enabled: automaticEnabled,
                         into: store
                     )
+                    await viewModel.resumeActiveRunIfNeeded(into: store)
                 }
                 .onOpenURL { url in
                     guard url.scheme == "markettemperature", url.host == "calculate" else { return }

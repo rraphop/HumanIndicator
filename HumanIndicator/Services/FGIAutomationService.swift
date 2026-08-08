@@ -86,9 +86,11 @@ struct FGIAutomationProgress: Decodable, Equatable, Sendable {
     let phase: String
     let detail: String?
     let targetDate: String?
+    /// Present only in the shared active-run file, identifying the worker.
+    let pid: Int32?
 
     private enum CodingKeys: String, CodingKey {
-        case fraction, phase, detail
+        case fraction, phase, detail, pid
         case targetDate = "target_date"
     }
 }
@@ -173,6 +175,7 @@ struct FGIAutomationService {
     static let productionBundleIdentifier = "com.personal.HumanIndicator"
     static let scheduleLabel = "com.personal.kospi-fgi-v2-1"
     static let scheduleTemplateName = "com.personal.kospi-fgi-v2-1.packaged.plist.template"
+    static let activeRunFileName = "kospi_fgi_v2_1_active_run.json"
 
     struct Locations {
         let root: URL
@@ -258,6 +261,43 @@ struct FGIAutomationService {
             workingDirectory: locations.root
         )
         return try Self.parseKRXOpenAPICheckOutcome(result.output, fallbackError: result.error)
+    }
+
+    /// The run currently in flight, started by any app instance, or nil.
+    ///
+    /// A worker outlives the app instance that launched it, so after a relaunch
+    /// the app has no child process to observe. The worker publishes its own
+    /// process id alongside its progress; a stale file left by a killed worker
+    /// is detected here and removed.
+    static func activeRun() -> FGIAutomationProgress? {
+        guard let locations = try? locations() else { return nil }
+        let path = locations.dataDirectory.appendingPathComponent(activeRunFileName)
+        guard let data = try? Data(contentsOf: path),
+              let progress = try? JSONDecoder().decode(FGIAutomationProgress.self, from: data),
+              let pid = progress.pid
+        else { return nil }
+        guard kill(pid, 0) == 0 || errno == EPERM else {
+            try? FileManager.default.removeItem(at: path)
+            return nil
+        }
+        return progress
+    }
+
+    /// Follow a run started elsewhere until its worker exits.
+    func observeActiveRun(
+        progressHandler: @MainActor @Sendable (FGIAutomationProgress) -> Void
+    ) async {
+        guard let locations = try? Self.locations() else { return }
+        let path = locations.dataDirectory.appendingPathComponent(Self.activeRunFileName)
+        var lastData: Data?
+        while let progress = Self.activeRun() {
+            let data = try? Data(contentsOf: path)
+            if data != lastData {
+                lastData = data
+                await progressHandler(progress)
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
     }
 
     func selfCheck() async throws -> Bool {

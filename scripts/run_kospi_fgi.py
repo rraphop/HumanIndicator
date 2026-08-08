@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import fcntl
 import json
 import os
@@ -51,27 +52,48 @@ def arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
+ACTIVE_RUN_FILENAME = "kospi_fgi_v2_1_active_run.json"
+
+
 class ProgressReporter:
+    """Publish progress to the caller's file and to a shared active-run file.
+
+    The caller-specific file belongs to the app instance that started this
+    worker.  That instance can quit while the worker keeps running, so the
+    same payload is also published to one well-known path carrying this
+    process id, letting any later app instance reattach to the run in flight.
+    """
+
     def __init__(self, path: Path | None) -> None:
         self.path = path
+        self.active_path: Path | None = None
         self.target_date: str | None = None
+
+    def publish_active_run(self, path: Path) -> None:
+        self.active_path = path
+        atexit.register(self.clear_active_run)
+
+    def clear_active_run(self) -> None:
+        if self.active_path is not None:
+            self.active_path.unlink(missing_ok=True)
 
     def set_target(self, target_date: date) -> None:
         self.target_date = target_date.isoformat()
 
     def report(self, fraction: float, phase: str, detail: str | None = None) -> None:
-        if self.path is None:
-            return
         payload = {
             "fraction": max(0.0, min(1.0, float(fraction))),
             "phase": phase,
             "detail": detail,
             "target_date": self.target_date,
         }
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(temporary, self.path)
+        for path, extra in ((self.path, {}), (self.active_path, {"pid": os.getpid()})):
+            if path is None:
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            temporary.write_text(json.dumps({**payload, **extra}, ensure_ascii=False), encoding="utf-8")
+            os.replace(temporary, path)
 
 
 def acquire_execution_lock(path: Path):
@@ -133,7 +155,10 @@ def main() -> int:
     if not args.check_krx_open_api:
         execution_lock = acquire_execution_lock(args.data_dir / "kospi_fgi_v2_1.lock")
         if execution_lock is None:
-            progress.report(1.0, "계산 중복 방지", "이미 실행 중인 작업 사용")
+            # Never publish progress here. This invocation performs no work, and
+            # reporting a fraction would overwrite the gauge of the run that is
+            # actually in flight -- reporting 1.0 in particular made a rejected
+            # button press look like a finished calculation.
             print(json.dumps({
                 "date": args.date.isoformat() if args.date else "-",
                 "status": "already_running",
@@ -149,6 +174,7 @@ def main() -> int:
                 "validation_issues": [],
             }, ensure_ascii=False, indent=2))
             return 3
+        progress.publish_active_run(args.data_dir / ACTIVE_RUN_FILENAME)
     progress.report(0.0, "실행 준비", "자동 계산 모듈을 시작하는 중")
     config = json.loads(args.config.read_text(encoding="utf-8"))
     krx = config["krx"]

@@ -117,6 +117,46 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    /// Reattach to a calculation that outlived the app instance that began it.
+    ///
+    /// The worker keeps running when the app quits, so on launch there may be a
+    /// run in flight that this instance never started. Without this the gauge
+    /// would sit at "실행 전" for hours while work is happening.
+    func resumeActiveRunIfNeeded(into store: SnapshotStore) async {
+        guard !isWorking, !isCalculatingFGI else { return }
+        guard FGIAutomationService.activeRun() != nil else { return }
+        isWorking = true
+        isCalculatingFGI = true
+        statusIsError = false
+        statusMessage = "이전에 시작된 KOSPI FGI 계산이 아직 진행 중입니다…"
+        defer {
+            isCalculatingFGI = false
+            isWorking = false
+        }
+        await attachToActiveRun(into: store)
+    }
+
+    private func attachToActiveRun(into store: SnapshotStore) async {
+        guard FGIAutomationService.activeRun() != nil else { return }
+        fgiCalculationStatus = "계산 중"
+        await FGIAutomationService().observeActiveRun { [weak self] progress in
+            guard let self else { return }
+            self.fgiProgress = min(1, max(0, progress.fraction))
+            self.fgiPhase = progress.phase
+            self.fgiProgressDetail = progress.detail ?? ""
+            if let targetDate = progress.targetDate, !targetDate.isEmpty {
+                self.fgiLastTargetDate = targetDate
+            }
+        }
+        // The worker has exited; whatever it finalized is already on disk.
+        fgiLastCollectedAt = .now
+        fgiCalculationStatus = "계산 완료"
+        fgiPhase = "계산 완료"
+        store.reloadFromExternalUpdate()
+        statusIsError = false
+        statusMessage = "진행 중이던 KOSPI FGI 계산이 끝나 그래프를 갱신했습니다."
+    }
+
     func calculateFearGreedIndex(
         force: Bool,
         bootstrap: Bool = false,
@@ -176,8 +216,14 @@ final class AppViewModel: ObservableObject {
                     ? "\(outcome.targetDate) 확정값이 이미 있어 재계산하지 않았습니다."
                     : "\(outcome.targetDate) KOSPI FGI 계산과 그래프 갱신을 완료했습니다."
                 statusIsError = false
+            } else if outcome.status == "already_running" {
+                // This press did no work. Leave the gauge showing the run that
+                // is actually in flight and follow it instead of overwriting it.
+                statusIsError = true
+                statusMessage = outcome.failureMessage
+                await attachToActiveRun(into: store)
             } else {
-                fgiProgress = 1
+                // A stopped collection is not a completed one; never fill the bar.
                 fgiPhase = "원자료 수집 중단"
                 fgiProgressDetail = outcome.statusDisplayName
                 statusIsError = true
