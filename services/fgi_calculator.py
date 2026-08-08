@@ -147,6 +147,7 @@ class FGICalculator:
         data_cutoff_at: datetime,
         raw_snapshot_path: str,
         previous_result: FGIResult | None = None,
+        intraday: bool = False,
     ) -> FGIResult:
         """Same v2.1 formula, run against a day whose raw data is still partial.
 
@@ -158,7 +159,7 @@ class FGICalculator:
         """
 
         daily = self._daily_rows(records)
-        target_row = self._partial_row(records, target_date)
+        target_row = self._partial_row(records, target_date, intraday=intraday)
         if not target_row:
             raise FGICalculationError("대상일 원자료가 없습니다.")
         # The target day is deliberately allowed to be partial; every earlier day
@@ -254,6 +255,7 @@ class FGICalculator:
                     target_date in getattr(self, "_s4_provisional_dates", set())
                     or target_date in getattr(self, "_vkospi_backup_dates", set())
                 ),
+                intraday=intraday,
             ),
             calculated_at=calculated_at,
             data_cutoff_at=data_cutoff_at,
@@ -263,33 +265,43 @@ class FGICalculator:
         )
 
     @staticmethod
-    def _provisional_status(missing: Sequence[str], *, s4_provisional: bool = False) -> str:
-        """v2.1 12항의 결측 등급.
+    def _provisional_status(
+        missing: Sequence[str], *, s4_provisional: bool = False, intraday: bool = False
+    ) -> str:
+        """잠정치 기준의 3단계 상태.
 
-        One gap still produces the day's index normally; the spec only downgrades
-        to a provisional value once two are missing, or when the one missing is
-        S1 or S3, whose direction and breadth the index cannot do without.
+        A live run is provisional by definition, whatever it managed to gather.
+        After the close, one gap still produces the day normally; the spec only
+        downgrades once two are missing, or when the one missing is S1 or S3,
+        whose direction and breadth the index cannot do without.
         """
 
+        if intraday:
+            return "intraday_provisional"
         if any(code in {"S1", "S3"} for code in missing) or len(missing) >= 2:
-            return "provisional_missing_data"
+            return "provisional_close"
         if s4_provisional:
             # 8항: 만기 이상치를 익일값 없이 보정하면 그날 S4는 잠정이다.
-            return "provisional_missing_data"
+            return "provisional_close"
         return "final"
 
-    def _partial_row(self, records: Sequence[CollectorRecord], target_date: date) -> dict[str, Decimal]:
-        """Target-day inputs that are confirmed closed, however few there are.
+    def _partial_row(
+        self, records: Sequence[CollectorRecord], target_date: date, *, intraday: bool = False
+    ) -> dict[str, Decimal]:
+        """Target-day inputs, however few there are.
 
-        Only `final` records qualify, which is what keeps an intraday quote from
-        being used as a closing value.
+        After the close only `final` records qualify, which is what keeps a live
+        quote from standing in for a closing value. An intraday run is the one
+        place a live quote is the intended input, so it also admits
+        `provisional_intraday` records -- and it can never write a final.
         """
 
+        accepted = {"final", "provisional_intraday"} if intraday else {"final"}
         row: dict[str, Decimal] = {}
         for record in records:
             if record.date != target_date or record.field not in self.input_fields:
                 continue
-            if record.status != "final" or record.value is None:
+            if record.status not in accepted or record.value is None:
                 continue
             row[record.field] = record.value if isinstance(record.value, Decimal) else Decimal(str(record.value))
         return row

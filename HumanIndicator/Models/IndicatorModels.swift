@@ -179,18 +179,57 @@ struct ComponentMetric: Codable, Hashable, Identifiable {
 
 enum FearGreedCalculationStatus: String, Codable {
     case final
+    /// 장중: 현재가와 현재까지 누적 거래대금으로 계산해 계속 변한다.
+    case intradayProvisional = "intraday_provisional"
+    /// 장 종료 후: 실제 마감값을 쓰되 미공개 원자료만 허용된 대체값을 쓴다.
+    case provisionalClose = "provisional_close"
+    case carriedForward = "carried_forward"
+    /// 이전 버전이 기록한 값도 계속 읽을 수 있어야 한다.
     case provisionalIntraday = "provisional_intraday"
     case provisionalMissingData = "provisional_missing_data"
-    case carriedForward = "carried_forward"
 
     var isFinal: Bool { self == .final }
+
+    /// 잠정치 세 단계 중 어느 칸에 표시할지.
+    var stage: FearGreedStage {
+        switch self {
+        case .intradayProvisional, .provisionalIntraday: .intraday
+        case .provisionalClose, .provisionalMissingData, .carriedForward: .close
+        case .final: .final
+        }
+    }
 
     var displayName: String {
         switch self {
         case .final: "확정치"
-        case .provisionalIntraday: "장중 잠정치"
-        case .provisionalMissingData: "원자료 결측 잠정치"
+        case .intradayProvisional, .provisionalIntraday: "장중 잠정치"
+        case .provisionalClose, .provisionalMissingData: "장 종료 후 잠정치"
         case .carriedForward: "전 거래일 확정 지수 유지"
+        }
+    }
+}
+
+/// v2.1 잠정치 기준의 세 단계. 산식은 같고 당일 원자료의 확정 수준만 다르다.
+enum FearGreedStage: String, CaseIterable, Identifiable {
+    case intraday
+    case close
+    case final
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .intraday: "장중 잠정치"
+        case .close: "장 종료 후 잠정치"
+        case .final: "확정치"
+        }
+    }
+
+    var caption: String {
+        switch self {
+        case .intraday: "현재가·현재 누적 거래대금"
+        case .close: "실제 종가·허용된 대체값"
+        case .final: "공식 확정 원자료"
         }
     }
 }

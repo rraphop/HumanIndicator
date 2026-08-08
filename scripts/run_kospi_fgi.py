@@ -46,6 +46,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--force", action="store_true", help="Operator-only retry beyond the automatic three-attempt limit")
     parser.add_argument("--raw-api-endpoint", help="Optional raw-record API; uses the same S1-S7 calculator")
     parser.add_argument("--import-wide-csv", type=Path, help="Import a template-shaped raw CSV into the cumulative raw store")
+    parser.add_argument("--intraday", action="store_true", help="장중 잠정치 계산: 18:05 게이트를 지나고 final을 만들지 않습니다")
     parser.add_argument("--bootstrap", action="store_true", help="Build the minimum 1,384-trading-day raw history, resumably")
     parser.add_argument("--progress-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--check-krx-open-api", action="store_true", help=argparse.SUPPRESS)
@@ -284,7 +285,10 @@ def main() -> int:
         progress_callback=progress.report,
     )
     try:
-        target_date = args.date or select_target_date(now, calendar, krx_open_api=client.uses_open_api)
+        target_date = args.date or (
+            now.astimezone(SEOUL).date() if args.intraday
+            else select_target_date(now, calendar, krx_open_api=client.uses_open_api)
+        )
         progress.set_target(target_date)
         progress.report(0.02, "거래일 확인", target_date.isoformat())
         if args.date is not None and not args.force and not args.bootstrap and app_database_has_final(app_db, target_date):
@@ -317,7 +321,7 @@ def main() -> int:
                 now,
                 progress=progress,
             )
-        outcome = pipeline.run(target_date, now=now, force=args.force)
+        outcome = pipeline.run(target_date, now=now, force=args.force, intraday=args.intraday)
     except RuntimeError as error:
         blocked_date = args.date or select_target_date(now, calendar, krx_open_api=client.uses_open_api)
         progress.report(1.0, "계산 중단", str(error))

@@ -80,6 +80,7 @@ class DailyFGIPipeline:
         collect_only: bool = False,
         require_previous: bool = True,
         reuse_complete_raw: bool = True,
+        intraday: bool = False,
     ) -> PipelineOutcome:
         self._report_progress(0.02, "거래일 확인", target_date.isoformat())
         now_kst = now.astimezone(SEOUL)
@@ -104,7 +105,9 @@ class DailyFGIPipeline:
             self._log(target_date, now_kst, attempt, "skipped", [failure], [])
             self._report_progress(1.0, "계산 중단", "KRX 휴장일")
             return PipelineOutcome(target_date, "skipped", attempt, None, (failure,), ())
-        if now_kst < self.calendar.finalization_cutoff(target_date):
+        # 장중 계산은 마감 전에 도는 것이 목적이므로 18:05 게이트를 지난다.
+        # 대신 결과가 final이 될 수 없고, 기존 final을 덮어쓰지도 못한다.
+        if not intraday and now_kst < self.calendar.finalization_cutoff(target_date):
             failure = {"code": "before_finalization_cutoff", "message": "18:05 KST 이전에는 final을 생성하지 않습니다.", "source": "trading_calendar"}
             self._log(target_date, now_kst, attempt, "validation_failed", [failure], [])
             self._report_progress(1.0, "계산 중단", "장 마감 자료 확정 전")
@@ -131,6 +134,7 @@ class DailyFGIPipeline:
                 now_kst=now_kst,
                 collect_only=collect_only,
                 require_previous=require_previous,
+                intraday=intraday,
             )
 
         collector_count = max(1, len(self.collectors))
@@ -191,6 +195,7 @@ class DailyFGIPipeline:
             now_kst=now_kst,
             collect_only=collect_only,
             require_previous=require_previous,
+            intraday=intraday,
         )
 
     def _finish(
@@ -204,6 +209,7 @@ class DailyFGIPipeline:
         now_kst: datetime,
         collect_only: bool,
         require_previous: bool,
+        intraday: bool = False,
     ) -> PipelineOutcome:
         """Validate, calculate and persist from whatever raw is now on disk."""
 
@@ -218,6 +224,7 @@ class DailyFGIPipeline:
             calendar=self.calendar,
             previous_records=previous_records,
             require_previous=require_previous,
+            intraday=intraday,
         )
         snapshot = self.writer.write_snapshot(
             target_date,
@@ -258,6 +265,7 @@ class DailyFGIPipeline:
                 data_cutoff_at=datetime.combine(target_date, time(15, 30), SEOUL),
                 raw_snapshot_path=str(snapshot),
                 previous_result=previous_result,
+                intraday=intraday,
             )
         except FGICalculationError as error:
             failure = {"code": "calculation_blocked", "message": str(error), "source": "fgi_calculator"}

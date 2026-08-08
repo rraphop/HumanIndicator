@@ -113,6 +113,7 @@ class RawDataValidator:
         calendar: TradingCalendar,
         previous_records: Sequence[CollectorRecord] = (),
         require_previous: bool = True,
+        intraday: bool = False,
     ) -> ValidationResult:
         issues: list[ValidationIssue] = []
         by_field = self._by_field(records, target_date, issues)
@@ -123,7 +124,11 @@ class RawDataValidator:
 
         if target_date > now.astimezone(SEOUL).date():
             issues.append(ValidationIssue("validation_failed", None, "미래 날짜 원자료입니다.", {}))
-        if not calendar.is_krx_trading_day(target_date):
+        # 장중 계산은 마감 전 현재가를 쓰는 것이 정의이므로, 거래일 확정과 18:05
+        # 게이트는 적용하지 않는다. 그 결과는 절대 final이 될 수 없다.
+        if intraday:
+            pass
+        elif not calendar.is_krx_trading_day(target_date):
             issues.append(ValidationIssue("validation_failed", "kospi_close", "대상일 KRX 거래일이 final KOSPI 종가로 확인되지 않았습니다.", {}))
         elif now.astimezone(SEOUL) < calendar.finalization_cutoff(target_date):
             issues.append(ValidationIssue("validation_failed", None, "거래일 18:05 KST 이전에는 final을 생성할 수 없습니다.", {}))

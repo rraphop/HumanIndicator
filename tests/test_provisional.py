@@ -69,7 +69,7 @@ class ProvisionalCalculationTests(unittest.TestCase):
     def test_two_gaps_downgrade_the_day_to_provisional(self) -> None:
         result = self.provisional({"put_option_value", "ktb_total_return_index"})
 
-        self.assertEqual(result.status, "provisional_missing_data")
+        self.assertEqual(result.status, "provisional_close")
         self.assertEqual(result.carried_forward_codes, ("S4", "S6"))
         self.assertEqual(result.coverage, Decimal("71.4"))
         self.assertEqual(result.coverage_grade, "LOW")
@@ -79,7 +79,7 @@ class ProvisionalCalculationTests(unittest.TestCase):
         result = self.provisional({"advances"})
 
         self.assertEqual(result.carried_forward_codes, ("S3",))
-        self.assertEqual(result.status, "provisional_missing_data")
+        self.assertEqual(result.status, "provisional_close")
 
     def test_three_gaps_hold_the_previous_trading_day_index(self) -> None:
         """12항: 3개 이상 결측이면 신규 산출하지 않고 전 거래일 지수를 유지한다."""
@@ -147,7 +147,55 @@ class ProvisionalCalculationTests(unittest.TestCase):
         # S1 and S6 both read the close, so both must fall back rather than
         # quietly treating an intraday quote as the day's closing value.
         self.assertEqual(result.carried_forward_codes, ("S1", "S6"))
-        self.assertEqual(result.status, "provisional_missing_data")
+        self.assertEqual(result.status, "provisional_close")
+
+
+class IntradayStageTests(unittest.TestCase):
+    """장중 잠정치는 현재가를 입력으로 받되 결코 확정치가 되지 않는다."""
+
+    def setUp(self) -> None:
+        self.history = synthetic_history(TARGET, count=FGICalculator.required_warmup + 1)
+        self.calculator = FGICalculator()
+        self.previous = self.calculator.calculate(
+            [record for record in self.history if record.date <= PREVIOUS],
+            target_date=PREVIOUS, calculated_at=NOW,
+            data_cutoff_at=NOW, raw_snapshot_path="fixture",
+        )
+        self.live = [
+            type(record)(
+                record.date, record.field, record.value, record.source,
+                record.source_url_or_dataset, record.retrieved_at_kst,
+                status="provisional_intraday" if record.date == TARGET else record.status,
+                unit=record.unit, metadata=record.metadata,
+            )
+            for record in self.history
+        ]
+
+    def test_intraday_run_consumes_live_quotes(self) -> None:
+        result = self.calculator.calculate_provisional(
+            self.live, target_date=TARGET, calculated_at=NOW, data_cutoff_at=NOW,
+            raw_snapshot_path="fixture", previous_result=self.previous, intraday=True,
+        )
+
+        self.assertEqual(result.status, "intraday_provisional")
+        self.assertEqual(result.carried_forward_codes, (),
+                         "현재가가 모두 있으면 장중에도 승계가 필요 없다.")
+        self.assertEqual(result.coverage, Decimal("100.0"))
+
+    def test_the_same_live_data_is_refused_as_a_closing_calculation(self) -> None:
+        """같은 원자료라도 장 종료 계산에서는 현재가를 마감값으로 쓰지 않는다."""
+        with self.assertRaises(FGICalculationError):
+            self.calculator.calculate_provisional(
+                self.live, target_date=TARGET, calculated_at=NOW, data_cutoff_at=NOW,
+                raw_snapshot_path="fixture", previous_result=self.previous, intraday=False,
+            )
+
+    def test_intraday_stays_provisional_even_when_nothing_is_missing(self) -> None:
+        result = self.calculator.calculate_provisional(
+            self.live, target_date=TARGET, calculated_at=NOW, data_cutoff_at=NOW,
+            raw_snapshot_path="fixture", previous_result=self.previous, intraday=True,
+        )
+        self.assertNotEqual(result.status, "final", "장중값은 확정치가 될 수 없다.")
 
 
 class SpecRuleTests(unittest.TestCase):

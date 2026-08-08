@@ -63,6 +63,7 @@ struct FearGreedView: View {
                 }
                 if let current, let score = current.fearGreedScore {
                     topCards(current, score: score)
+                    stageSection
                     changeSection
                     historySection
                     combinedSection
@@ -165,6 +166,62 @@ struct FearGreedView: View {
                 changeTile("월간", changes.monthly)
             }
         }
+    }
+
+    /// v2.1 잠정치 기준의 세 단계를 나란히 보여 준다. 같은 산식이고 당일 원자료의
+    /// 확정 수준만 다르므로, 어느 단계의 값을 보고 있는지가 값 자체만큼 중요하다.
+    private var stageSection: some View {
+        let byStage = Dictionary(
+            grouping: snapshots.filter { $0.fearGreedScore != nil && $0.fearGreedStatus != nil },
+            by: { $0.fearGreedStatus!.stage }
+        )
+        return SectionCard(
+            "잠정치 → 확정치",
+            subtitle: "세 단계 모두 동일한 v2.1 산식이며 당일 원자료의 확정 수준만 다릅니다"
+        ) {
+            HStack(spacing: 12) {
+                ForEach(FearGreedStage.allCases) { stage in
+                    stageTile(stage, latest: byStage[stage]?.max { $0.timestamp < $1.timestamp })
+                }
+            }
+        }
+    }
+
+    /// 당일 원자료로 계산된 구성요소 비율. 승계된 항목은 자기 출처 날짜를 들고
+    /// 있으므로 별도 컬럼 없이 구성요소만으로 알 수 있다.
+    private static func coverage(of snapshot: MarketSnapshot) -> Double {
+        let components = snapshot.components
+        guard !components.isEmpty else { return 100 }
+        let carried = components.filter { $0.sourceDate != nil && $0.sourceDate != snapshot.dayKey }
+        return Double(components.count - carried.count) / Double(components.count) * 100
+    }
+
+    private func stageTile(_ stage: FearGreedStage, latest: MarketSnapshot?) -> some View {
+        let tint: Color = stage == .final ? .orange : .secondary
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(stage.title).font(.subheadline.weight(.semibold))
+            Text(stage.caption).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+            if let latest, let score = latest.fearGreedScore {
+                Text(score, format: .number.precision(.fractionLength(1)))
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .foregroundStyle(tint)
+                Text(latest.dayKey).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                let coverage = Self.coverage(of: latest)
+                Text("완성도 \(Int(coverage.rounded()))%")
+                    .font(.caption2)
+                    .foregroundStyle(coverage >= 100 ? Color.secondary : Color.yellow)
+            } else {
+                Text("—").font(.system(size: 30, weight: .bold, design: .rounded))
+                    .foregroundStyle(.tertiary)
+                Text("아직 계산된 값 없음").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(
+            stage == .final ? Color.orange.opacity(0.08) : Color.secondary.opacity(0.07),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
     }
 
     private func changeTile(_ title: String, _ value: Double?) -> some View {
