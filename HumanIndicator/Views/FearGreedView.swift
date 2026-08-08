@@ -234,7 +234,8 @@ struct FearGreedView: View {
                 .chartYScale(domain: 0...100)
                 .chartYAxis { AxisMarks(values: [0, 25, 45, 55, 75, 100]) }
                 .chartScrollableAxes(.horizontal)
-                .chartXVisibleDomain(length: visibleDays * 86_400)
+                .chartXScale(domain: historyDomain(history, visibleDays: visibleDays))
+                .chartXVisibleDomain(length: (visibleDays + historyHeadroomDays(visibleDays)) * 86_400)
                 .chartScrollPosition(x: $historyScrollPosition)
                 .chartDateHover(dates: history.map(\.timestamp), selection: $hoveredHistoryDate)
                 .contentShape(Rectangle())
@@ -249,6 +250,23 @@ struct FearGreedView: View {
             .frame(height: 300)
             .onAppear { initializeHistoryViewportIfNeeded(history) }
         }
+    }
+
+    /// Blank space kept to the right of the newest point, as brokerage charts
+    /// do, so the latest day is readable instead of clipped by the frame edge.
+    /// It belongs to the viewport rather than to the data span, which keeps the
+    /// existing zoom limits and scroll clamping correct as written.
+    private func historyHeadroomDays(_ visibleDays: Double) -> Double {
+        min(max(visibleDays * 0.08, 2), 30)
+    }
+
+    private func historyDomain(_ history: [MarketSnapshot], visibleDays: Double) -> ClosedRange<Date> {
+        guard let first = history.first?.timestamp, let last = history.last?.timestamp else {
+            let now = Date.now
+            return now...now.addingTimeInterval(86_400)
+        }
+        let end = last.addingTimeInterval(historyHeadroomDays(visibleDays) * 86_400)
+        return first...max(end, first.addingTimeInterval(86_400))
     }
 
     private func historyTotalDays(_ history: [MarketSnapshot]) -> Double {

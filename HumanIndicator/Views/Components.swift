@@ -367,8 +367,27 @@ struct DualAxisCandlestickChart: View {
         return last == startDate ? last.addingTimeInterval(86_400) : last
     }
 
+    /// Empty space kept to the right of the newest point, as brokerage charts
+    /// do. Without it the latest day is drawn against the frame edge, where the
+    /// marker and its label are clipped and impossible to read comfortably.
+    /// Scaling it with the zoom level keeps the margin proportionate whether the
+    /// chart shows a week or five years.
+    private static func trailingHeadroom(forVisible duration: TimeInterval) -> TimeInterval {
+        min(max(duration * 0.08, day * 2), day * 30)
+    }
+
+    private var paddedEndDate: Date {
+        endDate.addingTimeInterval(Self.trailingHeadroom(forVisible: visibleDuration))
+    }
+
+    /// Span of real data. The trailing margin is added to the *viewport* rather
+    /// than to this, so zoom limits and scroll clamping keep working unchanged.
     private var dataDuration: TimeInterval {
         max(endDate.timeIntervalSince(startDate), Self.day)
+    }
+
+    private var visibleDurationWithHeadroom: TimeInterval {
+        visibleDuration + Self.trailingHeadroom(forVisible: visibleDuration)
     }
 
     private var maximumVisibleDuration: TimeInterval {
@@ -555,9 +574,9 @@ struct DualAxisCandlestickChart: View {
                     }
             }
         }
-        .chartXScale(domain: startDate...endDate)
+        .chartXScale(domain: startDate...paddedEndDate)
         .chartScrollableAxes(.horizontal)
-        .chartXVisibleDomain(length: visibleDuration)
+        .chartXVisibleDomain(length: visibleDurationWithHeadroom)
         .chartScrollPosition(x: $scrollPosition)
         .chartYScale(domain: 0...100)
         .chartXAxis(.hidden)
@@ -808,6 +827,8 @@ struct DualAxisCandlestickChart: View {
 
     private func clampedScrollPosition(_ position: Date, duration: TimeInterval) -> Date {
         guard duration < dataDuration else { return startDate }
+        // The margin lives inside the viewport, so the newest data still sits at
+        // this start offset; scrolling here reveals the margin, not blank data.
         let latestStart = endDate.addingTimeInterval(-duration)
         return min(max(position, startDate), latestStart)
     }

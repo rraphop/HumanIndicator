@@ -163,11 +163,24 @@ struct DashboardView: View {
                 }
             }
             .chartForegroundStyleScale(["인간지표": Color.teal, "공포·탐욕": Color.orange])
+            .chartXScale(domain: trendDomain(history))
             .chartYScale(domain: 0...100)
             .chartYAxis { AxisMarks(position: .leading, values: [0, 20, 40, 50, 60, 80, 100]) }
             .chartDateHover(dates: history.map(\.timestamp), selection: $hoveredTrendDate)
             .frame(height: 260)
         }
+    }
+
+    /// Keep the newest point clear of the frame edge. This chart does not
+    /// scroll, so the margin is only there to make the last day readable.
+    private func trendDomain(_ history: [MarketSnapshot]) -> ClosedRange<Date> {
+        guard let first = history.first?.timestamp, let last = history.last?.timestamp else {
+            let now = Date.now
+            return now...now.addingTimeInterval(86_400)
+        }
+        let span = max(last.timeIntervalSince(first), 86_400)
+        let end = last.addingTimeInterval(min(max(span * 0.05, 86_400), 5 * 86_400))
+        return first...end
     }
 
     private func makeHoverPoint(for snapshot: MarketSnapshot) -> DashboardHoverPoint? {
