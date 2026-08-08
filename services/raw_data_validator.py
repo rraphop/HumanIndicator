@@ -47,7 +47,12 @@ class ValidationIssue:
 # not bypass validation. Anomalies are therefore advisory by default -- they are
 # recorded in the result log, the daily snapshot and the run outcome so they stay
 # visible -- while genuine integrity failures still block `final`.
-ADVISORY_STATUSES = frozenset({"manual_review"})
+# `missing` joins the advisory set because v2.1 12항 gives absent inputs their own
+# policy: one gap still publishes the day, two mark it provisional, three hold the
+# previous index. Blocking here would pre-empt that policy and, as it did before,
+# stop a whole catch-up on the first incomplete day. Integrity failures -- wrong
+# date, wrong unit, duplicated field, changed bond series -- still block.
+ADVISORY_STATUSES = frozenset({"manual_review", "missing"})
 
 
 @dataclass(frozen=True)

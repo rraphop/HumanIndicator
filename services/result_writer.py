@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from collectors.base import CollectorRecord
-from .fgi_calculator import FGIResult
+from .fgi_calculator import FGIComponent, FGIResult
 from .trading_calendar import SEOUL
 
 
@@ -20,7 +20,8 @@ RAW_COLUMNS = [
 ]
 RESULT_COLUMNS = [
     "date", "fear_greed_score", "S1", "S2", "S3", "S4", "S5", "S6", "S7",
-    "status", "calculated_at", "data_cutoff_at", "data_source", "raw_snapshot_path", "components_json",
+    "status", "coverage", "calculated_at", "data_cutoff_at", "data_source",
+    "raw_snapshot_path", "components_json",
 ]
 WIDE_RAW_FIELDS = (
     "kospi_close", "new_high_count", "new_low_count", "eligible_kospi_count",
@@ -104,6 +105,48 @@ class ResultWriter:
             for row in self.read_csv(self.results_path)
             if row.get("status") == "final" and row.get("date")
         }
+
+    def load_result(self, day: date) -> FGIResult | None:
+        """Rebuild a stored result so its components can be carried forward.
+
+        v2.1 12항 keeps a missing component at the previous trading day's score,
+        which means the previous day's scores have to be readable back out of the
+        result store rather than recomputed.
+        """
+
+        key = day.isoformat()
+        row = next((row for row in self.read_csv(self.results_path) if row.get("date") == key), None)
+        if row is None or not row.get("fear_greed_score"):
+            return None
+        try:
+            payload = json.loads(row.get("components_json") or "[]")
+        except json.JSONDecodeError:
+            return None
+        components = tuple(
+            FGIComponent(
+                code=item["code"],
+                raw_value=Decimal(str(item["raw_value"])),
+                percentile=Decimal(str(item["percentile"])),
+                score=Decimal(str(item["score"])),
+                source_date=date.fromisoformat(item["source_date"]) if item.get("source_date") else day,
+                is_fallback=bool(item.get("is_fallback", False)),
+            )
+            for item in payload
+            if {"code", "raw_value", "percentile", "score"} <= set(item)
+        )
+        if len(components) != 7:
+            return None
+        return FGIResult(
+            date=day,
+            fear_greed_score=Decimal(row["fear_greed_score"]),
+            components=components,
+            status=row.get("status", "final"),
+            calculated_at=datetime.fromisoformat(row["calculated_at"]),
+            data_cutoff_at=datetime.fromisoformat(row["data_cutoff_at"]),
+            data_source=row.get("data_source", ""),
+            raw_snapshot_path=row.get("raw_snapshot_path", ""),
+            coverage=Decimal(row["coverage"]) if row.get("coverage") else Decimal(100),
+        )
 
     def import_wide_raw_csv(self, path: Path) -> dict[str, Any]:
         rows = self.read_csv(path)
@@ -238,6 +281,7 @@ class ResultWriter:
             "fear_greed_score": format(result.fear_greed_score, "f"),
             **{code: format(components[code].score, "f") for code in ("S1", "S2", "S3", "S4", "S5", "S6", "S7")},
             "status": result.status,
+            "coverage": format(result.coverage, "f"),
             "calculated_at": result.calculated_at.isoformat(),
             "data_cutoff_at": result.data_cutoff_at.isoformat(),
             "data_source": result.data_source,

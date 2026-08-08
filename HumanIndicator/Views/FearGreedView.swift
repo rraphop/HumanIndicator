@@ -424,6 +424,21 @@ struct FearGreedView: View {
                     .font(.subheadline.weight(.bold).monospacedDigit())
                     .foregroundStyle(.orange)
             }
+            // v2.1 12항: 승계된 구성요소가 있으면 그 사실이 보여야 한다.
+            let carried = snapshot.components.filter { $0.sourceDate != nil && $0.sourceDate != snapshot.dayKey }
+            if !carried.isEmpty {
+                Label(
+                    "전일 승계 \(carried.map { String($0.name.prefix(2)) }.joined(separator: "·"))",
+                    systemImage: "arrow.turn.up.right"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.yellow)
+            }
+            if let status = snapshot.fearGreedStatus, status != .final {
+                Label(status.displayName, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.yellow)
+            }
             Spacer()
             if isPinned {
                 Button("최신으로", systemImage: "arrow.uturn.right") {

@@ -244,12 +244,20 @@ class DailyFGIPipeline:
 
         self._report_progress(0.84, "백분위 지수 계산", "S1~S7 산식 적용")
         try:
-            result = self.calculator.calculate(
+            # v2.1 12항의 결측 정책을 통과시키려면 계산기가 판단해야 한다. 완전한
+            # 날에는 strict 경로와 같은 값을 내고, 결측이 있는 날만 승계·잠정·유지로
+            # 갈린다.
+            previous_result = None
+            previous_day = self.calendar.previous_trading_day(target_date)
+            if previous_day is not None:
+                previous_result = self.writer.load_result(previous_day)
+            result = self.calculator.calculate_provisional(
                 stored,
                 target_date=target_date,
                 calculated_at=now_kst,
                 data_cutoff_at=datetime.combine(target_date, time(15, 30), SEOUL),
                 raw_snapshot_path=str(snapshot),
+                previous_result=previous_result,
             )
         except FGICalculationError as error:
             failure = {"code": "calculation_blocked", "message": str(error), "source": "fgi_calculator"}
@@ -267,9 +275,11 @@ class DailyFGIPipeline:
             self._log(target_date, now_kst, attempt, "chart_refresh_failed", failures, [])
             self._report_progress(1.0, "그래프 갱신 실패", str(error))
             return PipelineOutcome(target_date, "chart_refresh_failed", attempt, result, tuple(failures), advisories)
-        self._log(target_date, now_kst, attempt, "final", [], advisories)
+        # The day's own status decides the outcome; 12항 can legitimately produce
+        # a provisional or a carried-forward day rather than a final one.
+        self._log(target_date, now_kst, attempt, result.status, [], advisories)
         self._report_progress(1.0, "계산 완료", target_date.isoformat())
-        return PipelineOutcome(target_date, "final", attempt, result, (), advisories)
+        return PipelineOutcome(target_date, result.status, attempt, result, (), advisories)
 
     @staticmethod
     def _has_complete_final_raw(records: Sequence[CollectorRecord], target_date: date) -> bool:

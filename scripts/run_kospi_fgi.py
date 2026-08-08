@@ -451,7 +451,10 @@ def run_catch_up(
         )
         # A previous transient failure must not permanently block this date.
         last_outcome = pipeline.run(day, now=now, force=True)
-        if last_outcome.status not in {"final", "already_final"}:
+        # 12항의 잠정치와 전일 지수 유지도 그날의 정상적인 산출 결과다.
+        if last_outcome.status not in {
+            "final", "already_final", "provisional_missing_data", "carried_forward",
+        }:
             progress.report(1.0, "누락 계산 중단", f"{day.isoformat()} · {index + 1:,}/{total:,}")
             print(json.dumps({
                 "date": day.isoformat(),

@@ -632,8 +632,41 @@ class PipelineGuardTests(unittest.TestCase):
             calendar=calendar,
             previous_records=previous,
         )
+        # v2.1 12항이 결측 정책을 정하므로 검증기는 결측을 차단하지 않고 보고만 한다.
+        self.assertTrue(validation.valid, "결측 차단은 12항의 결측 정책을 앞질러 막습니다.")
+        self.assertTrue(
+            any(issue.field == "call_option_value" and issue.status == "missing"
+                for issue in validation.advisory_issues),
+            "결측 항목은 반드시 기록되어야 합니다.",
+        )
+
+    def test_integrity_failures_still_block_even_though_gaps_do_not(self) -> None:
+        records = synthetic_history()
+        target = records[-1].date
+        current = [
+            record for record in records
+            if record.date == target and record.field != "government_bond_3y_yield"
+        ]
+        # 단위가 잘못된 금리는 결측이 아니라 무결성 위반이다.
+        broken = next(record for record in records
+                      if record.date == target and record.field == "corporate_aa_3y_yield")
+        current.append(CollectorRecord(
+            broken.date, broken.field, broken.value, broken.source,
+            broken.source_url_or_dataset, broken.retrieved_at_kst,
+            status=broken.status, unit="basis_point", metadata=broken.metadata,
+        ))
+        prior_date = max(record.date for record in records if record.date < target)
+        validation = RawDataValidator().validate(
+            current,
+            target_date=target,
+            now=datetime.combine(target, datetime.min.time(), SEOUL) + timedelta(hours=19),
+            calendar=TradingCalendar(trading_dates={prior_date, target}),
+            previous_records=[record for record in records if record.date == prior_date],
+        )
+
         self.assertFalse(validation.valid)
-        self.assertTrue(any(issue.field == "call_option_value" and issue.status == "missing" for issue in validation.issues))
+        self.assertTrue(any(issue.field == "corporate_aa_3y_yield"
+                            for issue in validation.blocking_issues))
 
     def test_failed_collector_placeholder_preserves_root_cause(self) -> None:
         records = synthetic_history()
