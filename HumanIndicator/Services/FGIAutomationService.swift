@@ -8,6 +8,8 @@ struct FGIAutomationOutcome {
     let failedItems: [String]
     let failureCodes: [String]
     let apiHTTPStatuses: [Int]
+    /// Unusual-but-usable values seen during a run that still produced a final.
+    let anomalies: [String]
     let rawOutput: String
 
     var succeeded: Bool { status == "final" || status == "already_final" }
@@ -71,6 +73,7 @@ struct FGIAutomationOutcome {
         case "blocked": "재시도 한도 도달"
         case "bootstrap_blocked": "최근 5년 초기 구축 중단"
         case "catchup_blocked": "누락 거래일 계산 중단"
+        case "catchup_partial": "일부 거래일만 계산됨"
         case "before_finalization_cutoff": "장 마감 자료 확정 전"
         case "not_trading_day": "KRX 휴장일"
         case "worker_failed": "작업기 실행 실패"
@@ -611,6 +614,7 @@ struct FGIAutomationService {
             },
             failureCodes: failureCodes,
             apiHTTPStatuses: apiHTTPStatuses.sorted(),
+            anomalies: object["anomalies"] as? [String] ?? [],
             rawOutput: output
         )
     }

@@ -40,21 +40,45 @@ class ValidationIssue:
         return {"status": self.status, "field": self.field, "message": self.message, "details": dict(self.details)}
 
 
+# A `manual_review` issue means "an unusual but internally consistent value was
+# observed", not "this data is unusable". Treating it as fatal used to stop the
+# catch-up loop for good: one large index move left every later trading day
+# uncalculated with no way to acknowledge it from the app, and `--force` does
+# not bypass validation. Anomalies are therefore advisory by default -- they are
+# recorded in the result log, the daily snapshot and the run outcome so they stay
+# visible -- while genuine integrity failures still block `final`.
+ADVISORY_STATUSES = frozenset({"manual_review"})
+
+
 @dataclass(frozen=True)
 class ValidationResult:
     issues: tuple[ValidationIssue, ...]
+    anomalies_block_final: bool = False
+
+    @property
+    def blocking_issues(self) -> tuple[ValidationIssue, ...]:
+        if self.anomalies_block_final:
+            return self.issues
+        return tuple(issue for issue in self.issues if issue.status not in ADVISORY_STATUSES)
+
+    @property
+    def advisory_issues(self) -> tuple[ValidationIssue, ...]:
+        if self.anomalies_block_final:
+            return ()
+        return tuple(issue for issue in self.issues if issue.status in ADVISORY_STATUSES)
 
     @property
     def valid(self) -> bool:
-        return not self.issues
+        return not self.blocking_issues
 
     @property
     def status(self) -> str:
+        blocking = self.blocking_issues
         priorities = ("validation_failed", "manual_review", "stale_source", "missing")
         for priority in priorities:
-            if any(issue.status == priority for issue in self.issues):
+            if any(issue.status == priority for issue in blocking):
                 return priority
-        return "final" if not self.issues else self.issues[0].status
+        return "final" if not blocking else blocking[0].status
 
 
 class RawDataValidator:
@@ -66,7 +90,9 @@ class RawDataValidator:
         kospi_return_limit: Decimal = Decimal("0.15"),
         vkospi_change_limit: Decimal = Decimal("0.50"),
         bond_index_return_limit: Decimal = Decimal("0.05"),
+        anomalies_block_final: bool = False,
     ) -> None:
+        self.anomalies_block_final = anomalies_block_final
         self.valid_stock_count_change_limit = valid_stock_count_change_limit
         self.rate_change_limit = rate_change_limit_percentage_points
         self.kospi_return_limit = kospi_return_limit
@@ -149,7 +175,10 @@ class RawDataValidator:
             if current is not None and prior is not None and abs(current - prior) > self.rate_change_limit:
                 issues.append(ValidationIssue("manual_review", field, "금리 일변동이 설정 한도를 초과했습니다.", {"change_percentage_points": float(current - prior), "limit": float(self.rate_change_limit)}))
 
-        return ValidationResult(tuple(self._deduplicate(issues)))
+        return ValidationResult(
+            tuple(self._deduplicate(issues)),
+            anomalies_block_final=self.anomalies_block_final,
+        )
 
     @staticmethod
     def _by_field(

@@ -66,7 +66,7 @@ class CalculationAndChartTests(unittest.TestCase):
             writer.upsert_result(result)
             refreshed = ChartRefresher(writer).refresh()
             self.assertEqual(refreshed, self.target)
-            rows = writer._read_csv(Path(directory) / "kospi_fgi_v2_1_chart.csv")
+            rows = writer.read_csv(Path(directory) / "kospi_fgi_v2_1_chart.csv")
             self.assertEqual(rows[-1]["date"], self.target.isoformat())
             self.assertEqual(rows[-1]["status"], "final")
 

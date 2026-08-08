@@ -125,14 +125,14 @@ final class AppViewModel: ObservableObject {
     func resumeActiveRunIfNeeded(into store: SnapshotStore) async {
         guard !isWorking, !isCalculatingFGI else { return }
         guard FGIAutomationService.activeRun() != nil else { return }
-        isWorking = true
+        // Deliberately not `isWorking`: that flag disables every control in the
+        // app, and a background worker only conflicts with starting another
+        // calculation. Importing or exporting stays available for the hours a
+        // catch-up can take.
         isCalculatingFGI = true
         statusIsError = false
         statusMessage = "이전에 시작된 KOSPI FGI 계산이 아직 진행 중입니다…"
-        defer {
-            isCalculatingFGI = false
-            isWorking = false
-        }
+        defer { isCalculatingFGI = false }
         await attachToActiveRun(into: store)
     }
 
@@ -212,9 +212,15 @@ final class AppViewModel: ObservableObject {
                 fgiPhase = outcome.status == "already_final" ? "기존 확정값 사용" : "계산 완료"
                 fgiProgressDetail = outcome.targetDate
                 store.reloadFromExternalUpdate()
-                statusMessage = outcome.status == "already_final"
+                let completion = outcome.status == "already_final"
                     ? "\(outcome.targetDate) 확정값이 이미 있어 재계산하지 않았습니다."
                     : "\(outcome.targetDate) KOSPI FGI 계산과 그래프 갱신을 완료했습니다."
+                // Anomalies never block the result, so the only place the user
+                // can learn about them is here.
+                statusMessage = outcome.anomalies.isEmpty
+                    ? completion
+                    : "\(completion) 이상치 \(outcome.anomalies.count)건을 확인하세요."
+                fgiFailedItems = outcome.anomalies.map { "이상치 · \($0)" }
                 statusIsError = false
             } else if outcome.status == "already_running" {
                 // This press did no work. Leave the gauge showing the run that

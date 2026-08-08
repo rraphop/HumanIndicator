@@ -96,7 +96,7 @@ struct FearGreedView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(viewModel.isWorking || viewModel.isCheckingKRXOpenAPI)
+                    .disabled(viewModel.isWorking || viewModel.isCalculatingFGI || viewModel.isCheckingKRXOpenAPI)
                 }
                 if viewModel.isCalculatingFGI || viewModel.fgiProgress > 0 {
                     VStack(alignment: .leading, spacing: 5) {

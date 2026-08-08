@@ -11,7 +11,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 from collectors.base import CollectionBatch, CollectorError, CollectorRecord
 from .chart_refresher import ChartRefresher
 from .fgi_calculator import FGICalculationError, FGICalculator, FGIResult
-from .raw_data_validator import RawDataValidator
+from .raw_data_validator import REQUIRED_FIELDS, RawDataValidator
 from .result_writer import ResultWriter
 from .trading_calendar import SEOUL, TradingCalendar
 
@@ -31,6 +31,11 @@ class PipelineOutcome:
 
 
 class DailyFGIPipeline:
+    # `kospi200_close` and `unchanged` feed no S1~S7 term and are intentionally
+    # absent from REQUIRED_FIELDS, so neither can block a final. They are kept
+    # because both are free -- KOSPI200 arrives in the same index response as
+    # KOSPI, and `unchanged` is derived arithmetic -- and both are audit
+    # context: advances + declines + unchanged must equal the observed count.
     expected_fields = {
         "krx_index": ("kospi_close", "kospi200_close"),
         "krx_stock": ("new_high_count", "new_low_count", "eligible_kospi_count", "advances", "declines", "unchanged"),
@@ -74,6 +79,7 @@ class DailyFGIPipeline:
         force: bool = False,
         collect_only: bool = False,
         require_previous: bool = True,
+        reuse_complete_raw: bool = True,
     ) -> PipelineOutcome:
         self._report_progress(0.02, "거래일 확인", target_date.isoformat())
         now_kst = now.astimezone(SEOUL)
@@ -103,6 +109,29 @@ class DailyFGIPipeline:
             self._log(target_date, now_kst, attempt, "validation_failed", [failure], [])
             self._report_progress(1.0, "계산 중단", "장 마감 자료 확정 전")
             return PipelineOutcome(target_date, "validation_failed", attempt, None, (failure,), ())
+
+        # Re-collecting a day whose raw store is already complete and final buys
+        # nothing: every S1~S7 input is fixed once the exchange closes. Catching
+        # up hundreds of days used to re-request all of them, which is why a
+        # backlog cost minutes per trading day instead of a fraction of a second.
+        stored = self.writer.load_raw_records()
+        if reuse_complete_raw and self._has_complete_final_raw(stored, target_date):
+            self._report_progress(0.60, "원자료 재사용", "이미 확정된 원자료 사용")
+            self.calendar.confirm_from_kospi(target_date, "final")
+            payloads["reused_raw"] = {
+                "method": "stored_final_raw",
+                "note": "확정 원자료가 이미 있어 자료원에 다시 요청하지 않았습니다.",
+            }
+            return self._finish(
+                target_date,
+                stored=stored,
+                payloads=payloads,
+                failures=failures,
+                attempt=attempt,
+                now_kst=now_kst,
+                collect_only=collect_only,
+                require_previous=require_previous,
+            )
 
         collector_count = max(1, len(self.collectors))
         for index, (name, collector) in enumerate(self.collectors.items()):
@@ -153,6 +182,31 @@ class DailyFGIPipeline:
         if kospi:
             self.calendar.confirm_from_kospi(target_date, kospi.status)
         stored = self.writer.load_raw_records()
+        return self._finish(
+            target_date,
+            stored=stored,
+            payloads=payloads,
+            failures=failures,
+            attempt=attempt,
+            now_kst=now_kst,
+            collect_only=collect_only,
+            require_previous=require_previous,
+        )
+
+    def _finish(
+        self,
+        target_date: date,
+        *,
+        stored: Sequence[CollectorRecord],
+        payloads: Mapping[str, Any],
+        failures: list[Mapping[str, Any]],
+        attempt: int,
+        now_kst: datetime,
+        collect_only: bool,
+        require_previous: bool,
+    ) -> PipelineOutcome:
+        """Validate, calculate and persist from whatever raw is now on disk."""
+
         target_records = [record for record in stored if record.date == target_date]
         previous_date = self.calendar.expected_previous_trading_day(target_date)
         previous_records = [record for record in stored if previous_date is not None and record.date == previous_date]
@@ -178,10 +232,15 @@ class DailyFGIPipeline:
             self._report_progress(1.0, "원자료 수집 중단", status)
             return PipelineOutcome(target_date, status, attempt, None, tuple(failures), tuple(issue.as_dict() for issue in validation.issues))
 
+        # Advisory anomalies do not block, but they must never be silently
+        # dropped: they travel with the successful outcome so the log, the CLI
+        # output and the app can all show what looked unusual.
+        advisories = tuple(issue.as_dict() for issue in validation.advisory_issues)
+
         if collect_only:
-            self._log(target_date, now_kst, attempt, "raw_final", [], [])
+            self._log(target_date, now_kst, attempt, "raw_final", [], advisories)
             self._report_progress(1.0, "원자료 구축 완료", target_date.isoformat())
-            return PipelineOutcome(target_date, "raw_final", attempt, None, (), ())
+            return PipelineOutcome(target_date, "raw_final", attempt, None, (), advisories)
 
         self._report_progress(0.84, "백분위 지수 계산", "S1~S7 산식 적용")
         try:
@@ -195,22 +254,31 @@ class DailyFGIPipeline:
         except FGICalculationError as error:
             failure = {"code": "calculation_blocked", "message": str(error), "source": "fgi_calculator"}
             failures.append(failure)
-            self._log(target_date, now_kst, attempt, "calculation_blocked", failures, [])
+            self._log(target_date, now_kst, attempt, "calculation_blocked", failures, advisories)
             self._report_progress(1.0, "계산 중단", "비교 이력 부족")
-            return PipelineOutcome(target_date, "calculation_blocked", attempt, None, tuple(failures), ())
+            return PipelineOutcome(target_date, "calculation_blocked", attempt, None, tuple(failures), advisories)
         self.writer.upsert_result(result)
         self._report_progress(0.94, "그래프 갱신", "최종 지수 저장 완료")
         try:
-            self.chart_refresher.refresh()
+            self.chart_refresher.refresh(stored)
         except Exception as error:
             failure = {"code": "chart_refresh_failed", "message": str(error), "source": "chart_refresher"}
             failures.append(failure)
             self._log(target_date, now_kst, attempt, "chart_refresh_failed", failures, [])
             self._report_progress(1.0, "그래프 갱신 실패", str(error))
-            return PipelineOutcome(target_date, "chart_refresh_failed", attempt, result, tuple(failures), ())
-        self._log(target_date, now_kst, attempt, "final", [], [])
+            return PipelineOutcome(target_date, "chart_refresh_failed", attempt, result, tuple(failures), advisories)
+        self._log(target_date, now_kst, attempt, "final", [], advisories)
         self._report_progress(1.0, "계산 완료", target_date.isoformat())
-        return PipelineOutcome(target_date, "final", attempt, result, (), ())
+        return PipelineOutcome(target_date, "final", attempt, result, (), advisories)
+
+    @staticmethod
+    def _has_complete_final_raw(records: Sequence[CollectorRecord], target_date: date) -> bool:
+        confirmed = {
+            record.field
+            for record in records
+            if record.date == target_date and record.status == "final" and record.value is not None
+        }
+        return REQUIRED_FIELDS.issubset(confirmed)
 
     def _report_progress(self, fraction: float, phase: str, detail: str | None = None) -> None:
         if self.progress_callback is not None:

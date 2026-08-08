@@ -31,6 +31,15 @@ WIDE_RAW_FIELDS = (
 COUNT_FIELDS = {
     "new_high_count", "new_low_count", "eligible_kospi_count", "advances", "declines",
 }
+# The template ships a `<field>_unit` column for every yield. Values are
+# normalized to percent on import so S7 keeps consuming a single unit and the
+# validator's percent requirement stays meaningful.
+YIELD_UNIT_TO_PERCENT = {
+    "percent": Decimal(1),
+    "percentage_point": Decimal(1),
+    "basis_point": Decimal("0.01"),
+    "bp": Decimal("0.01"),
+}
 
 
 class ResultWriter:
@@ -44,7 +53,7 @@ class ResultWriter:
         self.snapshot_directory.mkdir(parents=True, exist_ok=True)
 
     def upsert_raw(self, records: Sequence[CollectorRecord]) -> int:
-        rows = self._read_csv(self.raw_path)
+        rows = self.read_csv(self.raw_path)
         by_key = {(row.get("date", ""), row.get("field", "")): row for row in rows}
         changed = 0
         for record in records:
@@ -58,13 +67,17 @@ class ResultWriter:
             if existing != incoming:
                 by_key[key] = incoming
                 changed += 1
+        # Rewriting the whole raw store costs a full serialize of every record
+        # ever collected. Skip it when the batch changed nothing.
+        if not changed:
+            return 0
         ordered = [by_key[key] for key in sorted(by_key)]
-        self._write_csv_atomic(self.raw_path, RAW_COLUMNS, ordered)
+        self.write_csv_atomic(self.raw_path, RAW_COLUMNS, ordered)
         return changed
 
     def load_raw_records(self) -> list[CollectorRecord]:
         result: list[CollectorRecord] = []
-        for row in self._read_csv(self.raw_path):
+        for row in self.read_csv(self.raw_path):
             raw_value = row.get("value", "")
             metadata_raw = row.get("metadata_json", "")
             result.append(
@@ -88,12 +101,12 @@ class ResultWriter:
     def final_result_dates(self) -> set[date]:
         return {
             date.fromisoformat(row["date"])
-            for row in self._read_csv(self.results_path)
+            for row in self.read_csv(self.results_path)
             if row.get("status") == "final" and row.get("date")
         }
 
     def import_wide_raw_csv(self, path: Path) -> dict[str, Any]:
-        rows = self._read_csv(path)
+        rows = self.read_csv(path)
         if not rows:
             raise ValueError("가져올 원자료 행이 없습니다.")
         header = set(rows[0])
@@ -131,6 +144,8 @@ class ResultWriter:
                     else "KRW" if field in {"put_option_value", "call_option_value"}
                     else "index_point"
                 )
+                if value is not None and field.endswith("_yield"):
+                    value = self._yield_as_percent(row, field, value)
                 records.append(CollectorRecord(
                     day,
                     field,
@@ -148,6 +163,19 @@ class ResultWriter:
             "changed_raw_records": changed,
             "missing_by_field": dict(sorted(missing_by_field.items())),
         }
+
+    @staticmethod
+    def _yield_as_percent(row: Mapping[str, Any], field: str, value: Decimal) -> Decimal:
+        declared = str(row.get(f"{field}_unit") or "").strip().casefold().replace(" ", "_")
+        if not declared:
+            return value
+        try:
+            return value * YIELD_UNIT_TO_PERCENT[declared]
+        except KeyError:
+            raise ValueError(
+                f"{field}_unit 값을 해석할 수 없습니다: {declared!r}. "
+                f"허용 단위: {', '.join(sorted(YIELD_UNIT_TO_PERCENT))}"
+            ) from None
 
     def write_snapshot(
         self,
@@ -170,7 +198,7 @@ class ResultWriter:
         return path
 
     def upsert_result(self, result: FGIResult) -> bool:
-        rows = self._read_csv(self.results_path)
+        rows = self.read_csv(self.results_path)
         by_date = {row.get("date", ""): row for row in rows}
         incoming = self._result_row(result)
         existing = by_date.get(incoming["date"])
@@ -179,7 +207,7 @@ class ResultWriter:
         if existing == incoming:
             return False
         by_date[incoming["date"]] = incoming
-        self._write_csv_atomic(self.results_path, RESULT_COLUMNS, [by_date[key] for key in sorted(by_date)])
+        self.write_csv_atomic(self.results_path, RESULT_COLUMNS, [by_date[key] for key in sorted(by_date)])
         return True
 
     def append_log(self, event: Mapping[str, Any]) -> None:
@@ -218,14 +246,14 @@ class ResultWriter:
         }
 
     @staticmethod
-    def _read_csv(path: Path) -> list[dict[str, str]]:
+    def read_csv(path: Path) -> list[dict[str, str]]:
         if not path.exists() or path.stat().st_size == 0:
             return []
         with path.open(encoding="utf-8-sig", newline="") as handle:
             return list(csv.DictReader(handle))
 
     @staticmethod
-    def _write_csv_atomic(path: Path, fieldnames: Sequence[str], rows: Iterable[Mapping[str, Any]]) -> None:
+    def write_csv_atomic(path: Path, fieldnames: Sequence[str], rows: Iterable[Mapping[str, Any]]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary: str | None = None
         try:

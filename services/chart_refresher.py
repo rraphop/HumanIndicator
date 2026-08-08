@@ -5,8 +5,9 @@ import json
 import sqlite3
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
+from collectors.base import CollectorRecord
 from .result_writer import RESULT_COLUMNS, ResultWriter
 from .trading_calendar import SEOUL
 
@@ -21,16 +22,16 @@ class ChartRefresher:
         self.cache_path = writer.data_directory / "kospi_fgi_v2_1_chart.csv"
         self.app_database_path = app_database_path
 
-    def refresh(self) -> date:
+    def refresh(self, raw_records: Sequence[CollectorRecord] | None = None) -> date:
         if self.cache_path.exists():
             self.cache_path.unlink()
-        rows = [row for row in self.writer._read_csv(self.writer.results_path) if row.get("status") == "final"]
+        rows = [row for row in self.writer.read_csv(self.writer.results_path) if row.get("status") == "final"]
         if not rows:
             raise ChartRefreshError("그래프에 반영할 final 결과가 없습니다.")
         rows.sort(key=lambda row: row["date"])
-        ResultWriter._write_csv_atomic(self.cache_path, RESULT_COLUMNS, rows)
+        ResultWriter.write_csv_atomic(self.cache_path, RESULT_COLUMNS, rows)
         latest_result_date = date.fromisoformat(rows[-1]["date"])
-        latest_raw_date = self._latest_complete_raw_date()
+        latest_raw_date = self._latest_complete_raw_date(raw_records)
         # During a catch-up run, raw records can legitimately be ahead of the
         # latest calculated result. Reject only a result newer than its source.
         if latest_raw_date < latest_result_date:
@@ -39,16 +40,21 @@ class ChartRefresher:
             )
         if self.app_database_path:
             self._upsert_app_database(rows[-1])
-        reread = self.writer._read_csv(self.cache_path)
+        reread = self.writer.read_csv(self.cache_path)
         if not reread or date.fromisoformat(reread[-1]["date"]) != latest_result_date:
             raise ChartRefreshError("그래프 캐시의 최신 표시 날짜 검증에 실패했습니다.")
         return latest_result_date
 
-    def _latest_complete_raw_date(self) -> date:
+    def _latest_complete_raw_date(
+        self, raw_records: Sequence[CollectorRecord] | None = None
+    ) -> date:
         from .raw_data_validator import REQUIRED_FIELDS
 
+        # The caller usually already holds the parsed raw store; reparsing it
+        # here doubled the cost of every single refresh.
+        records = self.writer.load_raw_records() if raw_records is None else raw_records
         by_day: dict[date, set[str]] = {}
-        for record in self.writer.load_raw_records():
+        for record in records:
             if record.status == "final" and record.value is not None:
                 by_day.setdefault(record.date, set()).add(record.field)
         complete = [day for day, fields in by_day.items() if REQUIRED_FIELDS.issubset(fields)]

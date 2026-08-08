@@ -297,6 +297,163 @@ class PipelineGuardTests(unittest.TestCase):
             reporter.clear_active_run()
             self.assertFalse(active.exists())
 
+    def _anomalous_validation(self, *, block: bool):
+        target, previous = date(2026, 7, 31), date(2026, 7, 30)
+        calendar = TradingCalendar(trading_dates={target, previous})
+        now = datetime(2026, 8, 1, 19, 0, tzinfo=SEOUL)
+        records = [record for record in synthetic_history(target) if record.date == target]
+        previous_records = [
+            record for record in synthetic_history(previous) if record.date == previous
+        ]
+        # A single day well beyond the configured move limit.
+        spiked = [
+            CollectorRecord(
+                record.date, record.field,
+                record.value * Decimal("1.30") if record.field == "kospi_close" else record.value,
+                record.source, record.source_url_or_dataset, record.retrieved_at_kst,
+                status=record.status, unit=record.unit, metadata=record.metadata,
+            )
+            for record in records
+        ]
+        return RawDataValidator(anomalies_block_final=block).validate(
+            spiked,
+            target_date=target,
+            now=now,
+            calendar=calendar,
+            previous_records=previous_records,
+        )
+
+    def test_price_anomaly_is_advisory_and_does_not_block_final(self) -> None:
+        validation = self._anomalous_validation(block=False)
+        self.assertTrue(validation.valid, "이상치가 final을 막으면 이후 거래일이 영구히 막힙니다.")
+        self.assertEqual(validation.status, "final")
+        self.assertFalse(validation.blocking_issues)
+        self.assertTrue(
+            any(issue.field == "kospi_close" for issue in validation.advisory_issues),
+            "이상치는 차단하지 않더라도 반드시 보고되어야 합니다.",
+        )
+
+    def test_price_anomaly_still_blocks_when_configured_strict(self) -> None:
+        validation = self._anomalous_validation(block=True)
+        self.assertFalse(validation.valid)
+        self.assertEqual(validation.status, "manual_review")
+        self.assertFalse(validation.advisory_issues)
+
+    def test_complete_stored_raw_is_reused_instead_of_refetched(self) -> None:
+        target = date(2026, 8, 4)
+        history = synthetic_history(target)
+
+        class NeverCollect:
+            def collect(self, *args, **kwargs):
+                raise AssertionError("확정 원자료가 이미 있으면 자료원에 다시 요청하면 안 됩니다.")
+
+        with tempfile.TemporaryDirectory() as directory:
+            writer = ResultWriter(Path(directory))
+            writer.upsert_raw(history)
+            calendar = TradingCalendar()
+            for record in history:
+                if record.field == "kospi_close" and record.status == "final":
+                    calendar.confirm_from_kospi(record.date, record.status)
+            pipeline = DailyFGIPipeline(
+                collectors={"krx_index": NeverCollect()},
+                calendar=calendar,
+                writer=writer,
+            )
+
+            outcome = pipeline.run(
+                target, now=datetime(2026, 8, 4, 19, 0, tzinfo=SEOUL), force=True
+            )
+
+            self.assertEqual(outcome.status, "final")
+            self.assertIsNotNone(outcome.result)
+
+    def test_refetch_is_still_possible_when_reuse_is_disabled(self) -> None:
+        target = date(2026, 8, 4)
+        history = synthetic_history(target)
+
+        class CountingCollector:
+            calls = 0
+
+            def collect(self, target_date, retrieved_at=None):
+                CountingCollector.calls += 1
+                return CollectionBatch([
+                    record for record in history if record.date == target_date
+                ])
+
+        with tempfile.TemporaryDirectory() as directory:
+            writer = ResultWriter(Path(directory))
+            writer.upsert_raw(history)
+            calendar = TradingCalendar(trading_dates={target})
+            pipeline = DailyFGIPipeline(
+                collectors={"remote_raw": CountingCollector()},
+                calendar=calendar,
+                writer=writer,
+            )
+            pipeline.run(
+                target,
+                now=datetime(2026, 8, 4, 19, 0, tzinfo=SEOUL),
+                force=True,
+                collect_only=True,
+                reuse_complete_raw=False,
+            )
+
+        self.assertEqual(CountingCollector.calls, 1)
+
+    def test_documented_yield_units_are_normalized_to_percent(self) -> None:
+        header = (
+            "date,kospi_close,new_high_count,new_low_count,eligible_kospi_count,"
+            "advances,declines,put_option_value,call_option_value,vkospi,"
+            "ktb_total_return_index,government_bond_3y_yield,government_bond_3y_yield_unit,"
+            "corporate_aa_3y_yield,corporate_aa_3y_yield_unit,"
+            "corporate_bbb_3y_yield,corporate_bbb_3y_yield_unit\n"
+        )
+        row = (
+            "2026-08-04,6358.95,4,4,775,685,70,100,200,82.05,256.9,"
+            "3.740,percent,444.1,basis_point,10.253,percentage_point\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "raw.csv"
+            source.write_text(header + row, encoding="utf-8")
+            writer = ResultWriter(Path(directory) / "store")
+            writer.import_wide_raw_csv(source)
+            values = {
+                record.field: record.value
+                for record in writer.load_raw_records()
+                if record.field.endswith("_yield")
+            }
+
+        self.assertEqual(values["government_bond_3y_yield"], Decimal("3.740"))
+        self.assertEqual(values["corporate_aa_3y_yield"], Decimal("4.441"))
+        self.assertEqual(values["corporate_bbb_3y_yield"], Decimal("10.253"))
+
+    def test_unknown_yield_unit_is_rejected_rather_than_assumed(self) -> None:
+        header = (
+            "date,kospi_close,new_high_count,new_low_count,eligible_kospi_count,"
+            "advances,declines,put_option_value,call_option_value,vkospi,"
+            "ktb_total_return_index,government_bond_3y_yield,government_bond_3y_yield_unit,"
+            "corporate_aa_3y_yield,corporate_bbb_3y_yield\n"
+        )
+        row = "2026-08-04,6358.95,4,4,775,685,70,100,200,82.05,256.9,3.740,permille,4.441,10.253\n"
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "raw.csv"
+            source.write_text(header + row, encoding="utf-8")
+            writer = ResultWriter(Path(directory) / "store")
+            with self.assertRaises(ValueError):
+                writer.import_wide_raw_csv(source)
+
+    def test_packaged_holidays_are_found_outside_the_runtime_data_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            # The packaged app's --data-dir is Application Support and never
+            # contains the shipped list; it must still resolve.
+            resolved = run_module.holidays_path(Path(directory))
+            self.assertTrue(resolved.exists(), "번들에 동봉한 휴장일 목록을 찾지 못했습니다.")
+            calendar = TradingCalendar.from_files(None, resolved)
+            self.assertTrue(calendar.holidays)
+
+            override = Path(directory) / "krx_holidays.csv"
+            override.write_text("date\n2026-03-02\n", encoding="utf-8")
+            self.assertEqual(run_module.holidays_path(Path(directory)), override)
+
     def test_manual_target_before_cutoff_uses_latest_completed_day(self) -> None:
         previous = date(2026, 8, 4)
         calendar = TradingCalendar(trading_dates={previous})
@@ -380,8 +537,32 @@ class PipelineGuardTests(unittest.TestCase):
                 raise CollectorError("stale_source", "아직 없음", source="KRX")
 
         pipeline = type("Pipeline", (), {"collectors": {"krx_index": IndexCollector()}})()
-        with self.assertRaises(CollectorError):
-            discover_catch_up_dates(pipeline, TradingCalendar(trading_dates={last}), last, target)
+        confirmed, blocker = discover_catch_up_dates(
+            pipeline, TradingCalendar(trading_dates={last}), last, target
+        )
+
+        self.assertEqual(confirmed, [], "미공개 최신일을 거래일로 확정하면 안 됩니다.")
+        self.assertIsNotNone(blocker)
+        self.assertEqual(blocker.code, "stale_source")
+
+    def test_catch_up_keeps_days_confirmed_before_the_source_failed(self) -> None:
+        last = date(2026, 7, 30)
+        reachable = date(2026, 7, 31)
+        unreachable = date(2026, 8, 3)
+
+        class IndexCollector:
+            def collect(self, day, retrieved_at=None):
+                raise CollectorError("collector_auth_required", "로그인 필요", source="KRX")
+
+        pipeline = type("Pipeline", (), {"collectors": {"krx_index": IndexCollector()}})()
+        # The earlier day is already a known trading day; only the later one
+        # needs the source that is down.
+        calendar = TradingCalendar(trading_dates={last, reachable})
+        confirmed, blocker = discover_catch_up_dates(pipeline, calendar, last, unreachable)
+
+        self.assertEqual(confirmed, [reachable], "자료원이 막혀도 확정된 날은 살려야 합니다.")
+        self.assertIsNotNone(blocker)
+        self.assertEqual(blocker.code, "collector_auth_required")
 
     def test_intraday_final_is_blocked(self) -> None:
         target = date(2026, 8, 4)

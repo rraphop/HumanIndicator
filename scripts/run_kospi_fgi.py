@@ -8,10 +8,11 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Mapping, Sequence
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -29,7 +30,7 @@ from collectors.playwright_fallback import KRXPlaywrightDownloadFallback
 from collectors.remote_raw_collector import RemoteRawCollector
 from services.chart_refresher import ChartRefresher
 from services.pipeline import DailyFGIPipeline
-from services.raw_data_validator import REQUIRED_FIELDS, RawDataValidator
+from services.raw_data_validator import ADVISORY_STATUSES, REQUIRED_FIELDS, RawDataValidator
 from services.result_writer import ResultWriter
 from services.trading_calendar import SEOUL, TradingCalendar
 
@@ -38,7 +39,7 @@ def arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="KOSPI FGI v2.1 daily official-source collection")
     parser.add_argument("--date", type=date.fromisoformat)
     parser.add_argument("--now", type=datetime.fromisoformat, help="Test/operations override; timezone required")
-    parser.add_argument("--data-dir", type=Path, default=PROJECT_ROOT / "data")
+    parser.add_argument("--data-dir", type=Path, default=PROJECT_ROOT / "Data")
     parser.add_argument("--config", type=Path, default=PROJECT_ROOT / "config" / "kospi_fgi_v2_1.json")
     parser.add_argument("--app-db", type=Path, help="Optional HumanIndicator SQLite path")
     parser.add_argument("--enable-playwright", action="store_true", help="Use only after KRX direct request requires login")
@@ -94,6 +95,38 @@ class ProgressReporter:
             temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
             temporary.write_text(json.dumps({**payload, **extra}, ensure_ascii=False), encoding="utf-8")
             os.replace(temporary, path)
+
+
+def holidays_path(data_dir: Path) -> Path:
+    """Locate the exchange-holiday list, preferring a user-maintained copy.
+
+    The packaged app runs with --data-dir pointing at Application Support while
+    the shipped holiday list lives beside the code inside the bundle, so looking
+    only in the data directory silently found nothing and every holiday had to be
+    rediscovered through failed API probes.
+    """
+
+    override = data_dir / "krx_holidays.csv"
+    if override.exists():
+        return override
+    return PROJECT_ROOT / "Data" / "krx_holidays.csv"
+
+
+def prune_stale_progress_files(data_dir: Path, *, older_than_seconds: float = 6 * 3600) -> None:
+    """Delete progress files orphaned by app instances that never came back.
+
+    The app removes its own file when a run ends, but a crash or force-quit
+    leaves one behind forever. A live run keeps rewriting its file, so its
+    modification time stays recent and it is never a candidate here.
+    """
+
+    cutoff = time.time() - older_than_seconds
+    for path in data_dir.glob("fgi-progress-*.json"):
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+        except OSError:
+            continue
 
 
 def acquire_execution_lock(path: Path):
@@ -175,6 +208,7 @@ def main() -> int:
             }, ensure_ascii=False, indent=2))
             return 3
         progress.publish_active_run(args.data_dir / ACTIVE_RUN_FILENAME)
+        prune_stale_progress_files(args.data_dir)
     progress.report(0.0, "실행 준비", "자동 계산 모듈을 시작하는 중")
     config = json.loads(args.config.read_text(encoding="utf-8"))
     krx = config["krx"]
@@ -196,7 +230,10 @@ def main() -> int:
                 **import_summary,
             }, ensure_ascii=False, indent=2))
             return 0
-    calendar = TradingCalendar.from_files(args.data_dir / "krx_trading_days.csv", args.data_dir / "krx_holidays.csv")
+    calendar = TradingCalendar.from_files(
+        args.data_dir / "krx_trading_days.csv",
+        holidays_path(args.data_dir),
+    )
     for record in writer.load_raw_records():
         if record.field == "kospi_close" and record.status == "final":
             calendar.confirm_from_kospi(record.date, record.status)
@@ -218,6 +255,7 @@ def main() -> int:
         kospi_return_limit=Decimal(str(validator_config.get("kospi_return_limit", 0.15))),
         vkospi_change_limit=Decimal(str(validator_config.get("vkospi_change_limit", 0.50))),
         bond_index_return_limit=Decimal(str(validator_config.get("bond_index_return_limit", 0.05))),
+        anomalies_block_final=bool(validator_config.get("anomalies_block_final", False)),
     )
     if args.raw_api_endpoint:
         collectors = {
@@ -292,8 +330,19 @@ def main() -> int:
         "result": outcome.result.as_dict() if outcome.result else None,
         "failures": list(outcome.failures),
         "validation_issues": list(outcome.validation_issues),
+        "anomalies": anomaly_messages(outcome.validation_issues),
     }, ensure_ascii=False, indent=2))
     return 0 if outcome.status in {"final", "already_final", "skipped"} else 2
+
+
+def anomaly_messages(issues: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Human-readable advisory notes attached to an otherwise successful run."""
+
+    return [
+        f"{issue.get('field') or '전체'}: {issue.get('message', '')}".strip()
+        for issue in issues
+        if issue.get("status") in ADVISORY_STATUSES
+    ]
 
 
 def select_target_date(now: datetime, calendar: TradingCalendar, *, krx_open_api: bool = False) -> date:
@@ -346,31 +395,32 @@ def run_catch_up(
         }, ensure_ascii=False, indent=2))
         return 0
 
+    blocker: CollectorError | None = None
     if last_final is None:
         candidates = [target_date]
     else:
-        try:
-            candidates = discover_catch_up_dates(
-                pipeline,
-                calendar,
-                last_final,
-                target_date,
-                progress_callback=lambda completed, total, day: progress.report(
-                    0.02 + (completed / max(1, total)) * 0.16,
-                    "누락 거래일 확인",
-                    f"{completed:,}/{total:,} · {day.isoformat()}",
-                ),
-            )
-        except CollectorError as error:
-            failure = error.as_dict()
-            progress.report(1.0, "누락 계산 중단", str(error))
+        candidates, blocker = discover_catch_up_dates(
+            pipeline,
+            calendar,
+            last_final,
+            target_date,
+            progress_callback=lambda completed, total, day: progress.report(
+                0.02 + (completed / max(1, total)) * 0.16,
+                "누락 거래일 확인",
+                f"{completed:,}/{total:,} · {day.isoformat()}",
+            ),
+        )
+        # A source that goes down at the frontier must not discard the earlier
+        # days we can already calculate from raw we hold.
+        if not candidates and blocker is not None:
+            progress.report(1.0, "누락 계산 중단", str(blocker))
             print(json.dumps({
                 "date": target_date.isoformat(),
                 "status": "catchup_blocked",
                 "attempt": 0,
                 "calculated_dates": [],
                 "calculated_count": 0,
-                "failures": [failure],
+                "failures": [blocker.as_dict()],
                 "validation_issues": [],
             }, ensure_ascii=False, indent=2))
             return 2
@@ -390,6 +440,7 @@ def run_catch_up(
         return 0
 
     calculated: list[date] = []
+    anomalies: list[str] = []
     last_outcome = None
     total = len(missing)
     for index, day in enumerate(missing):
@@ -414,19 +465,25 @@ def run_catch_up(
             }, ensure_ascii=False, indent=2))
             return 2
         calculated.append(day)
+        anomalies.extend(
+            f"{day.isoformat()} · {note}"
+            for note in anomaly_messages(last_outcome.validation_issues)
+        )
 
-    progress.report(1.0, "누락 계산 완료", f"{len(calculated):,}거래일 · {target_date.isoformat()}")
+    reached = max(calculated) if calculated else target_date
+    progress.report(1.0, "누락 계산 완료", f"{len(calculated):,}거래일 · {reached.isoformat()}")
     print(json.dumps({
-        "date": target_date.isoformat(),
-        "status": "final",
+        "date": reached.isoformat(),
+        "status": "catchup_partial" if blocker is not None else "final",
         "attempt": last_outcome.attempt if last_outcome else 0,
         "calculated_dates": [value.isoformat() for value in calculated],
         "calculated_count": len(calculated),
         "result": last_outcome.result.as_dict() if last_outcome and last_outcome.result else None,
-        "failures": [],
+        "failures": [blocker.as_dict()] if blocker is not None else [],
         "validation_issues": [],
+        "anomalies": anomalies,
     }, ensure_ascii=False, indent=2))
-    return 0
+    return 2 if blocker is not None else 0
 
 
 def discover_catch_up_dates(
@@ -435,8 +492,13 @@ def discover_catch_up_dates(
     start_exclusive: date,
     target_date: date,
     progress_callback: Callable[[int, int, date], None] | None = None,
-) -> list[date]:
-    """Confirm forward KRX trading dates without trusting a stale last date."""
+) -> tuple[list[date], CollectorError | None]:
+    """Confirm forward KRX trading dates without trusting a stale last date.
+
+    Returns the days confirmed so far plus the error that stopped confirmation,
+    if any. Reporting them together lets the caller calculate the confirmed days
+    instead of throwing away a whole backlog because the newest day is missing.
+    """
 
     potential: list[date] = []
     candidate = start_exclusive + timedelta(days=1)
@@ -455,15 +517,17 @@ def discover_catch_up_dates(
                 batch = index_collector.collect(day)
             except CollectorError as error:
                 if error.code != "stale_source":
-                    raise
+                    # The source itself is unusable (auth, network, schema).
+                    # Stop confirming, but hand back what is already confirmed.
+                    return confirmed, error
                 if day == target_date:
-                    raise CollectorError(
+                    return confirmed, CollectorError(
                         error.code,
                         f"최신 완료 거래일 {target_date.isoformat()} 원자료가 아직 공개되지 않았습니다.",
                         source=error.source,
                         retryable=error.retryable,
                         details=error.details,
-                    ) from error
+                    )
                 calendar.holidays.add(day)
             else:
                 kospi = next(
@@ -477,7 +541,7 @@ def discover_catch_up_dates(
                     None,
                 )
                 if kospi is None:
-                    raise CollectorError(
+                    return confirmed, CollectorError(
                         "collector_schema_changed",
                         "KOSPI 거래일 확인 응답에 확정 종가가 없습니다.",
                         source="KRX",
@@ -486,7 +550,7 @@ def discover_catch_up_dates(
                 confirmed.append(day)
         if progress_callback is not None:
             progress_callback(index + 1, len(potential), day)
-    return confirmed
+    return confirmed, None
 
 
 def run_bootstrap(
@@ -561,7 +625,11 @@ def run_bootstrap(
             collect_only=True,
             require_previous=previous_day is not None and previous_day in completed,
         )
-        completed = complete_dates()
+        # Recomputing this from the raw store after every single day reparsed a
+        # file that grows all bootstrap long, making the pass quadratic. The
+        # outcome already says whether the day landed complete.
+        if last_outcome.status == "raw_final":
+            completed.add(day)
         if last_outcome.failures:
             progress.report(
                 1.0,
@@ -589,11 +657,12 @@ def run_bootstrap(
         "date": target_date.isoformat(),
         "status": outcome.status,
         "attempt": outcome.attempt,
-        "completed_trading_days": len(complete_dates().intersection(candidates)),
+        "completed_trading_days": len(completed.intersection(candidates)),
         "required_trading_days": required_days,
         "result": outcome.result.as_dict() if outcome.result else None,
         "failures": list(outcome.failures),
         "validation_issues": list(outcome.validation_issues),
+        "anomalies": anomaly_messages(outcome.validation_issues),
     }, ensure_ascii=False, indent=2))
     return 0 if outcome.status in {"final", "already_final"} else 2
 

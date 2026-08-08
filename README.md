@@ -114,7 +114,7 @@ ECOS는 최신 일일지표의 구조화 응답과 과거 `StatisticSearch` 일�
 | `vkospi` | S5 VKOSPI/50일 이동평균 |
 | `ktb_total_return_index` | S6 국고채 종합 총수익지수 20일 수익률 |
 | `government_bond_3y_yield`, `corporate_aa_3y_yield`, `corporate_bbb_3y_yield` | S7 신용 스프레드 |
-| 각 `*_yield_unit` | `percent`, `percentage_point`, `basis_point`; 각 금리를 bp로 통일한 후 계산 |
+| 각 `*_yield_unit` | `percent`, `percentage_point`, `basis_point`. 가져올 때 모두 `percent`로 환산해 저장하며, S7은 환산된 값으로 계산합니다. 열을 비우면 `percent`로 봅니다. 그 밖의 값은 가져오기를 거부합니다 |
 | `is_intraday` | 장중 산출값을 잠정치로 표시 |
 | `data_cutoff_at` | 해당 원자료의 마감 기준 시각 |
 

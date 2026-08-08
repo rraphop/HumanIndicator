@@ -57,7 +57,7 @@ struct DataManagementView: View {
                                 )
                             }
                         }
-                        .disabled(viewModel.isWorking || viewModel.isCheckingKRXOpenAPI)
+                        .disabled(viewModel.isWorking || viewModel.isCalculatingFGI || viewModel.isCheckingKRXOpenAPI)
                         if viewModel.isCalculatingFGI { ProgressView().controlSize(.small) }
                         Spacer()
                     }

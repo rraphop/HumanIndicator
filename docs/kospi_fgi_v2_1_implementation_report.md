@@ -41,7 +41,6 @@ LaunchAgent 템플릿은 배포 앱에 번들된다. 앱은 첫 실행 때 템�
 - `collectors/krx_derivatives_collector.py`: 모든 만기·행사가 풋/콜 거래대금 합계
 - `collectors/krx_vkopsi_collector.py`, `collectors/bond_index_collector.py`
 - `collectors/ecos_rate_collector.py`: 최신 일일지표와 과거 통계검색 분리
-- `collectors/kofia_rate_collector.py`: 선택적 공개 JSON 수집기
 - `collectors/playwright_fallback.py`: 로그인된 프로필을 쓰는 KRX CSV 폴백
 - `collectors/remote_raw_collector.py`: 선택적 후순위 원자료 API 공통 레코드 파서
 - `services/trading_calendar.py`: 거래일, 18:05 확정 제한, 예약 시각

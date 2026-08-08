@@ -131,11 +131,13 @@ fi
   "$APP_PATH/Contents/Resources/ko.lproj/InfoPlist.strings"
 
 AUTOMATION_ROOT="$APP_PATH/Contents/Resources/KOSPIFGI"
-/bin/mkdir -p "$AUTOMATION_ROOT" "$AUTOMATION_ROOT/data"
+/bin/mkdir -p "$AUTOMATION_ROOT" "$AUTOMATION_ROOT/Data"
 for directory in collectors services scripts config automation; do
   /usr/bin/ditto "$PROJECT_ROOT/$directory" "$AUTOMATION_ROOT/$directory"
 done
-/bin/cp "$PROJECT_ROOT/data/krx_holidays.csv" "$AUTOMATION_ROOT/data/krx_holidays.csv"
+# Matches holidays_path() in run_kospi_fgi.py, which falls back to <root>/Data
+# because the runtime --data-dir points at Application Support, not the bundle.
+/bin/cp "$PROJECT_ROOT/Data/krx_holidays.csv" "$AUTOMATION_ROOT/Data/krx_holidays.csv"
 /bin/chmod +x "$AUTOMATION_ROOT/scripts/run_kospi_fgi.py" "$AUTOMATION_ROOT/scripts/prepare_krx_playwright_profile.py" "$AUTOMATION_ROOT/automation/run_packaged_worker.py"
 PYTHONPATH="$AUTOMATION_ROOT" PYTHONDONTWRITEBYTECODE=1 \
   /usr/bin/python3 "$AUTOMATION_ROOT/scripts/run_kospi_fgi.py" --self-check >/dev/null
