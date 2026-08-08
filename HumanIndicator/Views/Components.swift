@@ -185,6 +185,19 @@ struct ChartDateTooltip: View {
 private struct ChartDateHoverModifier: ViewModifier {
     let dates: [Date]
     @Binding var selection: Date?
+    /// Optional click-to-keep selection. Hovering is transient, so a detail
+    /// panel driven only by hover empties the moment the pointer leaves.
+    var pinned: Binding<Date?>?
+
+    private func nearestDate(at location: CGPoint, proxy: ChartProxy, geometry: GeometryProxy) -> Date? {
+        guard let plotFrame = proxy.plotFrame else { return nil }
+        let frame = geometry[plotFrame]
+        guard frame.contains(location) else { return nil }
+        guard let value: Date = proxy.value(atX: location.x - frame.origin.x) else { return nil }
+        return dates.min {
+            abs($0.timeIntervalSince(value)) < abs($1.timeIntervalSince(value))
+        }
+    }
 
     func body(content: Content) -> some View {
         content.chartOverlay { proxy in
@@ -195,35 +208,29 @@ private struct ChartDateHoverModifier: ViewModifier {
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let location):
-                            guard let plotFrame = proxy.plotFrame else {
-                                selection = nil
-                                return
-                            }
-                            let frame = geometry[plotFrame]
-                            guard frame.contains(location) else {
-                                selection = nil
-                                return
-                            }
-                            let xPosition = location.x - frame.origin.x
-                            guard let hoveredDate: Date = proxy.value(atX: xPosition) else {
-                                selection = nil
-                                return
-                            }
-                            selection = dates.min {
-                                abs($0.timeIntervalSince(hoveredDate)) < abs($1.timeIntervalSince(hoveredDate))
-                            }
+                            selection = nearestDate(at: location, proxy: proxy, geometry: geometry)
                         case .ended:
                             selection = nil
                         }
                     }
+                    .simultaneousGesture(
+                        SpatialTapGesture().onEnded { value in
+                            guard let pinned,
+                                  let date = nearestDate(at: value.location, proxy: proxy, geometry: geometry)
+                            else { return }
+                            // Clicking the pinned day again releases it.
+                            pinned.wrappedValue = pinned.wrappedValue == date ? nil : date
+                        }
+                    )
             }
         }
     }
 }
 
 extension View {
-    func chartDateHover(dates: [Date], selection: Binding<Date?>) -> some View {
-        modifier(ChartDateHoverModifier(dates: dates, selection: selection))
+    func chartDateHover(dates: [Date], selection: Binding<Date?>,
+                        pinned: Binding<Date?>? = nil) -> some View {
+        modifier(ChartDateHoverModifier(dates: dates, selection: selection, pinned: pinned))
     }
 }
 

@@ -164,9 +164,14 @@ struct DataImporter {
         if rows.contains(where: { string($0, aliases: ["content", "text", "body", "본문", "내용"]) != nil }) {
             let posts = rows.compactMap { row -> LocalPost? in
                 guard let content = string(row, aliases: ["content", "text", "body", "본문", "내용"]),
-                      let date = date(row, aliases: dateAliases) else { return nil }
+                      let stamp = timestamp(row, aliases: dateAliases) else { return nil }
                 let source = string(row, aliases: ["source", "site", "community", "출처", "사이트"]) ?? "기타"
-                return LocalPost(timestamp: date, source: source, content: content)
+                return LocalPost(
+                    timestamp: stamp.date,
+                    source: source,
+                    content: content,
+                    hasTimeOfDay: stamp.hasTimeOfDay
+                )
             }
             return SentimentAnalyzer.aggregate(posts)
         }
@@ -396,13 +401,17 @@ struct DataImporter {
     }
 
     private func date(_ row: [String: Any], aliases: [String]) -> Date? {
+        timestamp(row, aliases: aliases)?.date
+    }
+
+    private func timestamp(_ row: [String: Any], aliases: [String]) -> (date: Date, hasTimeOfDay: Bool)? {
         guard let raw = value(row, aliases: aliases) else { return nil }
         if let number = raw as? NSNumber {
             let value = number.doubleValue
-            return Date(timeIntervalSince1970: value > 10_000_000_000 ? value / 1_000 : value)
+            return (Date(timeIntervalSince1970: value > 10_000_000_000 ? value / 1_000 : value), true)
         }
         guard let text = raw as? String else { return nil }
-        return DateParser.parse(text)
+        return DateParser.parseWithPrecision(text)
     }
 
     private func metricArray<T: Decodable>(_ row: [String: Any], aliases: [String], as type: T.Type) -> T? {
@@ -418,18 +427,32 @@ struct DataImporter {
 enum DateParser {
     private static let isoWithFraction = ISO8601DateFormatter()
     private static let iso = ISO8601DateFormatter()
-    private static let formats = ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd", "yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd"]
+    /// Paired with whether the format carries a time of day, so callers can tell
+    /// a real midnight from a date that simply never had a clock time.
+    private static let formats: [(format: String, hasTimeOfDay: Bool)] = [
+        ("yyyy-MM-dd HH:mm:ss", true),
+        ("yyyy-MM-dd HH:mm", true),
+        ("yyyy-MM-dd", false),
+        ("yyyy/MM/dd HH:mm:ss", true),
+        ("yyyy/MM/dd", false),
+    ]
 
     static func parse(_ string: String) -> Date? {
+        parseWithPrecision(string)?.date
+    }
+
+    static func parseWithPrecision(_ string: String) -> (date: Date, hasTimeOfDay: Bool)? {
         isoWithFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = isoWithFraction.date(from: string) ?? iso.date(from: string) { return date }
-        for format in formats {
+        if let date = isoWithFraction.date(from: string) ?? iso.date(from: string) {
+            return (date, true)
+        }
+        for entry in formats {
             let formatter = DateFormatter()
             formatter.calendar = Calendar(identifier: .gregorian)
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
-            formatter.dateFormat = format
-            if let date = formatter.date(from: string) { return date }
+            formatter.dateFormat = entry.format
+            if let date = formatter.date(from: string) { return (date, entry.hasTimeOfDay) }
         }
         return nil
     }

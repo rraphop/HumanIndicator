@@ -808,6 +808,49 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertEqual(items.first?.source, "테스트뉴스")
     }
 
+    func testGoogleNewsRSSKeepsEachItemPublicationTime() {
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss><channel>
+        <item><title>장 초반 상승</title><source>뉴스A</source><pubDate>Fri, 07 Aug 2026 00:20:00 GMT</pubDate></item>
+        <item><title>오후 급락</title><source>뉴스B</source><pubDate>Fri, 07 Aug 2026 05:40:00 GMT</pubDate></item>
+        <item><title>시각 없음</title><source>뉴스C</source></item>
+        </channel></rss>
+        """
+        let items = GoogleNewsRSSParser.items(from: Data(xml.utf8))
+
+        XCTAssertEqual(items.count, 3)
+        // 00:20 UTC and 05:40 UTC are 09:20 and 14:40 in Seoul.
+        XCTAssertNotEqual(items[0].publishedAt, items[1].publishedAt,
+                          "기사마다 다른 발행 시각을 유지해야 시간대 분포가 만들어집니다.")
+        XCTAssertNil(items[2].publishedAt)
+    }
+
+    func testHourlyDistributionUsesSeoulTimeAndSkipsUntimedPosts() {
+        let seoul = TimeZone(identifier: "Asia/Seoul")!
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = seoul
+        let day = calendar.date(from: DateComponents(year: 2026, month: 8, day: 7))!
+        func at(_ hour: Int) -> Date { calendar.date(byAdding: .hour, value: hour, to: day)! }
+
+        let posts = [
+            LocalPost(timestamp: at(9), source: "A", content: "상승"),
+            LocalPost(timestamp: at(9), source: "A", content: "반등"),
+            LocalPost(timestamp: at(14), source: "B", content: "급락"),
+            LocalPost(timestamp: at(0), source: "C", content: "하락", hasTimeOfDay: false),
+        ]
+
+        let record = SentimentAnalyzer.aggregate(posts).first
+        let hourly = try? XCTUnwrap(record?.hourly)
+
+        XCTAssertEqual(record?.postCount, 4, "시각이 없어도 그날의 표본에는 포함해야 합니다.")
+        XCTAssertEqual(hourly?.first { $0.hour == 9 }?.count, 2)
+        XCTAssertEqual(hourly?.first { $0.hour == 14 }?.count, 1)
+        XCTAssertEqual(hourly?.first { $0.hour == 0 }?.count, 0,
+                       "시각을 모르는 게시물을 자정에 몰아 넣으면 안 됩니다.")
+        XCTAssertEqual(hourly?.reduce(0) { $0 + $1.count }, 3)
+    }
+
     private func makeV21Inputs(count: Int, endingOn endDate: Date? = nil) -> [KOSPIFearGreedInput] {
         tradingDates(count: count, endingOn: endDate).map { date in
             KOSPIFearGreedInput(

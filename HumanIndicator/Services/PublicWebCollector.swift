@@ -51,6 +51,9 @@ struct PublicMarketCurrent {
 struct PublicNewsItem: Hashable {
     let title: String
     let source: String
+    /// Real publication time from the feed. Without it every headline would
+    /// share one timestamp and the hourly chart would show a single spike.
+    let publishedAt: Date?
 }
 
 /// API 키 없이 개인용 공개 웹 페이지와 RSS를 읽어 일별 집계만 만든다.
@@ -91,8 +94,16 @@ struct PublicWebCollector {
         }
 
         let uniqueNews = Self.deduplicated(newsItems)
+        // Prefer each headline's own publication time. Falling back to the market
+        // snapshot time for everything is what previously stacked every post into
+        // a single hour of the day.
         let newsPosts = uniqueNews.map {
-            LocalPost(timestamp: current.timestamp, source: $0.source, content: $0.title)
+            LocalPost(
+                timestamp: $0.publishedAt ?? current.timestamp,
+                source: $0.source,
+                content: $0.title,
+                hasTimeOfDay: $0.publishedAt != nil
+            )
         }
         let human = SentimentAnalyzer.aggregate(newsPosts).first
         let marketConfidence = IndicatorEngine.clamped(40 + Double(components.count) / 6 * 45)
@@ -333,6 +344,7 @@ enum GoogleNewsRSSParser {
         private var currentElement = ""
         private var title = ""
         private var source = ""
+        private var pubDate = ""
 
         func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
                     qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
@@ -341,6 +353,7 @@ enum GoogleNewsRSSParser {
                 isInsideItem = true
                 title = ""
                 source = ""
+                pubDate = ""
             }
         }
 
@@ -348,6 +361,7 @@ enum GoogleNewsRSSParser {
             guard isInsideItem else { return }
             if currentElement == "title" { title += string }
             else if currentElement == "source" { source += string }
+            else if currentElement == "pubDate" { pubDate += string }
         }
 
         func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
@@ -355,12 +369,39 @@ enum GoogleNewsRSSParser {
                 let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleanTitle.isEmpty {
-                    items.append(PublicNewsItem(title: cleanTitle, source: cleanSource.isEmpty ? "Google 뉴스" : cleanSource))
+                    items.append(PublicNewsItem(
+                        title: cleanTitle,
+                        source: cleanSource.isEmpty ? "Google 뉴스" : cleanSource,
+                        publishedAt: RFC822DateParser.parse(pubDate)
+                    ))
                 }
                 isInsideItem = false
             }
             currentElement = ""
         }
+    }
+}
+
+/// RSS feeds date items in RFC 822 (`Sat, 08 Aug 2026 09:30:00 GMT`), which
+/// none of the app's other parsers accept.
+enum RFC822DateParser {
+    private static let formats = [
+        "EEE, dd MMM yyyy HH:mm:ss zzz",
+        "EEE, dd MMM yyyy HH:mm zzz",
+        "dd MMM yyyy HH:mm:ss zzz",
+    ]
+
+    static func parse(_ string: String) -> Date? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        for format in formats {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.dateFormat = format
+            if let date = formatter.date(from: trimmed) { return date }
+        }
+        return nil
     }
 }
 

@@ -288,15 +288,44 @@ struct HumanDetailView: View {
     }
 
     private func hourlySection(_ snapshot: MarketSnapshot) -> some View {
-        SectionCard("시간대별 게시물 수") {
-            if snapshot.hourly.isEmpty {
+        let counted = snapshot.hourly.reduce(0) { $0 + $1.count }
+        // Posts whose source gave only a calendar date are deliberately absent
+        // from the histogram; say so rather than let the totals look wrong.
+        let untimed = max(0, (snapshot.postCount ?? counted) - counted)
+        let busiest = snapshot.hourly.max { $0.count < $1.count }
+        return SectionCard(
+            "시간대별 게시물 수",
+            subtitle: "\(DateKey.make(snapshot.timestamp)) 하루치를 게시 시각(KST) 기준으로 집계"
+        ) {
+            if snapshot.hourly.isEmpty || counted == 0 {
                 Text("시간대 집계 없음").foregroundStyle(.secondary).frame(height: 220)
             } else {
                 Chart(snapshot.hourly) { metric in
                     BarMark(x: .value("시", metric.hour), y: .value("게시물", metric.count)).foregroundStyle(.indigo.gradient)
                 }
-                .chartXAxis { AxisMarks(values: [0, 6, 9, 12, 15, 18, 23]) }
+                .chartXAxis {
+                    AxisMarks(values: [0, 3, 6, 9, 12, 15, 18, 21]) { value in
+                        AxisGridLine()
+                        AxisTick()
+                        AxisValueLabel {
+                            if let hour = value.as(Int.self) { Text("\(hour)시") }
+                        }
+                    }
+                }
                 .frame(height: 220)
+
+                HStack(spacing: 12) {
+                    if let busiest, busiest.count > 0 {
+                        Label("최다 \(busiest.hour)시 · \(busiest.count)건", systemImage: "clock.badge.checkmark")
+                    }
+                    Label("시각 집계 \(counted)건", systemImage: "sum")
+                    if untimed > 0 {
+                        Label("시각 정보 없는 \(untimed)건 제외", systemImage: "clock.badge.questionmark")
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .font(.caption)
             }
         }
         .frame(maxWidth: .infinity)

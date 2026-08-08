@@ -27,6 +27,7 @@ struct FearGreedView: View {
     @AppStorage("fgiForceRecalculation") private var forceRecalculation = false
     @StateObject private var exportState = FearGreedExportState()
     @State private var hoveredHistoryDate: Date?
+    @State private var pinnedHistoryDate: Date?
     @State private var showingFormulaSummary = false
     @State private var historyVisibleDays = 60.0
     @State private var historyScrollPosition = Date.now
@@ -35,6 +36,13 @@ struct FearGreedView: View {
     @State private var didInitializeHistoryViewport = false
 
     private var current: MarketSnapshot? { IndicatorEngine.preferredFearGreedSnapshot(in: snapshots) }
+
+    /// The day the user clicked on the history chart, if it still exists.
+    private var selectedSnapshot: MarketSnapshot? {
+        guard let pinnedHistoryDate else { return nil }
+        return IndicatorEngine.finalFearGreedSnapshots(in: snapshots)
+            .first { $0.timestamp == pinnedHistoryDate }
+    }
     private var changes: FearGreedChange { IndicatorEngine.fearGreedChanges(in: snapshots) }
     private let formulaSummaries = [
         FearGreedFormulaSummary(id: "S1", name: "시장 모멘텀", formula: "KOSPI 종가 ÷ 125일 이동평균", isInverted: false, sourceOrganization: "한국거래소"),
@@ -58,8 +66,11 @@ struct FearGreedView: View {
                     changeSection
                     historySection
                     combinedSection
-                    componentSection(current)
-                    sourceSection(current)
+                    // The breakdown follows the day picked on the history chart,
+                    // so the user can see how any past score was produced.
+                    let detail = selectedSnapshot ?? current
+                    componentSection(detail)
+                    sourceSection(detail)
                 } else {
                     EmptyDataView(title: "공포·탐욕 데이터가 없습니다", message: "KRX 인증키를 저장했다면 ‘지수계산’을 누르세요. 최초 5년 이력이 필요하면 데이터 관리에서 ‘최근 5년 원자료 초기 구축’을 실행하세요. CSV 가져오기는 선택 기능입니다.")
                 }
@@ -210,6 +221,11 @@ struct FearGreedView: View {
                                 .symbolSize(history.count > 90 ? 12 : 24)
                         }
                     }
+                    ForEach(selectedSnapshot.map { [$0] } ?? [], id: \.dayKey) { snapshot in
+                        RuleMark(x: .value("선택 고정", snapshot.timestamp))
+                            .foregroundStyle(.orange.opacity(0.85))
+                            .lineStyle(StrokeStyle(lineWidth: 1.5))
+                    }
                     ForEach(hoveredSnapshot.map { [$0] } ?? [], id: \.dayKey) { snapshot in
                         if let score = snapshot.fearGreedScore {
                             RuleMark(x: .value("선택 날짜", snapshot.timestamp))
@@ -237,7 +253,9 @@ struct FearGreedView: View {
                 .chartXScale(domain: historyDomain(history, visibleDays: visibleDays))
                 .chartXVisibleDomain(length: (visibleDays + historyHeadroomDays(visibleDays)) * 86_400)
                 .chartScrollPosition(x: $historyScrollPosition)
-                .chartDateHover(dates: history.map(\.timestamp), selection: $hoveredHistoryDate)
+                .chartDateHover(dates: history.map(\.timestamp),
+                                selection: $hoveredHistoryDate,
+                                pinned: $pinnedHistoryDate)
                 .contentShape(Rectangle())
                 .simultaneousGesture(historyDragGesture(history: history, plotWidth: geometry.size.width))
                 .background {
@@ -389,8 +407,47 @@ struct FearGreedView: View {
         }
     }
 
+    /// Makes the displayed day unmistakable. Without it a pinned past date looks
+    /// identical to the latest one and the numbers below appear simply wrong.
+    @ViewBuilder
+    private func selectedDateBanner(_ snapshot: MarketSnapshot) -> some View {
+        let isPinned = pinnedHistoryDate != nil
+        HStack(spacing: 8) {
+            Label(
+                "\(snapshot.dayKey) 기준\(isPinned ? "" : " · 최신 확정일")",
+                systemImage: isPinned ? "pin.fill" : "clock.badge.checkmark"
+            )
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(isPinned ? .orange : .secondary)
+            if let score = snapshot.fearGreedScore {
+                Text("\(score, specifier: "%.1f")")
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.orange)
+            }
+            Spacer()
+            if isPinned {
+                Button("최신으로", systemImage: "arrow.uturn.right") {
+                    pinnedHistoryDate = nil
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            (isPinned ? Color.orange.opacity(0.10) : Color.secondary.opacity(0.08)),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+    }
+
     private func componentSection(_ snapshot: MarketSnapshot) -> some View {
-        SectionCard("세부 구성요소", subtitle: "S1~S7을 각각 1/7 동일가중해 최종 지수를 산출") {
+        SectionCard(
+            "세부 구성요소",
+            subtitle: "S1~S7을 각각 1/7 동일가중해 최종 지수를 산출 · 위 이력 그래프에서 날짜를 클릭하면 그날의 구성요소를 봅니다"
+        ) {
+            selectedDateBanner(snapshot)
+
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showingFormulaSummary.toggle()

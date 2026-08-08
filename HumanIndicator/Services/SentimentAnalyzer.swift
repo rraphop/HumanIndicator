@@ -4,10 +4,30 @@ struct LocalPost {
     let timestamp: Date
     let source: String
     let content: String
+    /// False when the source only gave a calendar date. Such a post still counts
+    /// toward the day, but placing it at midnight would invent a posting hour,
+    /// so it is left out of the hourly distribution.
+    let hasTimeOfDay: Bool
+
+    init(timestamp: Date, source: String, content: String, hasTimeOfDay: Bool = true) {
+        self.timestamp = timestamp
+        self.source = source
+        self.content = content
+        self.hasTimeOfDay = hasTimeOfDay
+    }
 }
 
 /// 원문은 메모리에서만 분석하고 저장하지 않는다. 로컬 SQLite에는 일별 집계치만 들어간다.
 enum SentimentAnalyzer {
+    /// Days are bucketed in Asia/Seoul, so hours must be read in the same zone.
+    /// Using the system zone put a post's hour in a different day than its own
+    /// aggregate whenever the Mac was set to another region.
+    static let seoulCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Seoul") ?? calendar.timeZone
+        return calendar
+    }()
+
     static let keywordWeights: [String: Double] = [
         "매수": 1.0, "상한가": 2.0, "존버": 0.6, "가즈아": 1.5, "대박": 1.2,
         "반등": 1.1, "상승": 0.8, "급등": 1.6, "강세": 1.0, "신고가": 1.4,
@@ -43,8 +63,10 @@ enum SentimentAnalyzer {
                 let normalized = max(-2.5, min(2.5, weight))
                 totalWeight += normalized
                 sourceWeights[post.source, default: []].append(normalized)
-                let hour = Calendar(identifier: .gregorian).component(.hour, from: post.timestamp)
-                if hours.indices.contains(hour) { hours[hour] += 1 }
+                if post.hasTimeOfDay {
+                    let hour = Self.seoulCalendar.component(.hour, from: post.timestamp)
+                    if hours.indices.contains(hour) { hours[hour] += 1 }
+                }
                 if normalized > 0.15 { positive += 1 }
                 else if normalized < -0.15 { negative += 1 }
                 else { neutral += 1 }
