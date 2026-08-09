@@ -201,8 +201,21 @@ if [[ -z "$ATTACHED_DEVICE" ]]; then
 fi
 
 /usr/bin/SetFile -a C "$MOUNT_DIR"
-/usr/bin/osascript "$PROJECT_ROOT/Packaging/LayoutDMG.applescript" \
-  "$MOUNT_DIR" "$INSTALL_APP_NAME" "$APPLICATIONS_LINK_NAME"
+# The window layout is cosmetic: it positions the icons and sets the background.
+# It needs permission to drive Finder, which the operator grants once in System
+# Settings > Privacy & Security > Automation. A missing grant used to abort the
+# whole build even though the installer itself -- the app and the Applications
+# link -- is already complete, so failing here only drops the styling.
+LAYOUT_LOG="$PACKAGE_TEMP/layout.log"
+if /usr/bin/osascript "$PROJECT_ROOT/Packaging/LayoutDMG.applescript" \
+  "$MOUNT_DIR" "$INSTALL_APP_NAME" "$APPLICATIONS_LINK_NAME" >"$LAYOUT_LOG" 2>&1; then
+  LAYOUT_APPLIED=1
+else
+  LAYOUT_APPLIED=0
+  print -u2 "경고: 설치 창 레이아웃을 적용하지 못했습니다. DMG 기능에는 영향이 없습니다."
+  print -u2 "      $(/usr/bin/tail -n 1 "$LAYOUT_LOG")"
+  print -u2 "      시스템 설정 > 개인정보 보호 및 보안 > 자동화에서 Finder 제어를 허용한 뒤 다시 빌드하면 적용됩니다."
+fi
 /bin/sync
 # Finder briefly touching the mounted staging volume gets its copy of the app
 # registered with Launch Services. Unregister it before detaching so the
@@ -214,4 +227,7 @@ ATTACHED_DEVICE=""
   -o "$TEMP_DMG" >/dev/null
 /usr/bin/ditto "$TEMP_DMG" "$DMG_PATH"
 
+if (( LAYOUT_APPLIED == 0 )); then
+  print -u2 "참고: 이 DMG에는 설치 창 배경과 아이콘 배치가 적용되지 않았습니다."
+fi
 print "$DMG_PATH"
