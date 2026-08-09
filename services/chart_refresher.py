@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import json
 import sqlite3
 from datetime import date, datetime, time
@@ -39,7 +40,9 @@ class ChartRefresher:
                 f"그래프 마지막 날짜({latest_result_date})와 원자료 마지막 final 날짜({latest_raw_date})가 다릅니다."
             )
         if self.app_database_path:
-            self._upsert_app_database(rows[-1])
+            for row in rows:
+                self._upsert_app_database(row)
+            self._upsert_kospi_candles()
         reread = self.writer.read_csv(self.cache_path)
         if not reread or date.fromisoformat(reread[-1]["date"]) != latest_result_date:
             raise ChartRefreshError("그래프 캐시의 최신 표시 날짜 검증에 실패했습니다.")
@@ -61,6 +64,92 @@ class ChartRefresher:
         if not complete:
             raise ChartRefreshError("필수 원자료가 모두 final인 날짜가 없습니다.")
         return max(complete)
+
+    def kospi_daily_candles(self) -> dict[date, tuple[float, float, float, float]]:
+        """KOSPI OHLC per session, read from the KRX Open API disk cache.
+
+        S1~S7 only need the close, so the collectors store just that. The chart
+        wants candles, and the cached index responses already carry open, high
+        and low alongside it -- reading them back costs no request.
+        """
+
+        directory = self.writer.data_directory / "krx-open-api-cache" / "idx__kospi_dd_trd"
+        if not directory.is_dir():
+            return {}
+        candles: dict[date, tuple[float, float, float, float]] = {}
+        for path in sorted(directory.glob("*.json.gz")):
+            stem = path.name.split(".", 1)[0]
+            if len(stem) != 8 or not stem.isdigit():
+                continue
+            try:
+                with gzip.open(path, "rt", encoding="utf-8") as handle:
+                    rows = json.load(handle).get("rows", [])
+            except (OSError, json.JSONDecodeError):
+                continue
+            row = next(
+                (item for item in rows
+                 if isinstance(item, Mapping)
+                 and str(item.get("IDX_NM", "")).strip() in {"코스피", "KOSPI"}),
+                None,
+            )
+            if row is None:
+                continue
+            values = [self._number(row.get(key)) for key in
+                      ("OPNPRC_IDX", "HGPRC_IDX", "LWPRC_IDX", "CLSPRC_IDX")]
+            if any(value is None for value in values):
+                continue
+            candles[date(int(stem[:4]), int(stem[4:6]), int(stem[6:]))] = tuple(values)  # type: ignore[arg-type]
+        return candles
+
+    def _upsert_kospi_candles(self) -> None:
+        """Fill the chart's KOSPI columns for every session we hold.
+
+        The index itself only exists once the five-year warm-up is satisfied, so
+        the price series reaches much further back than the score does. Rows are
+        created for those earlier sessions with no score attached.
+        """
+
+        candles = self.kospi_daily_candles()
+        if not candles or self.app_database_path is None:
+            return
+        connection = sqlite3.connect(self.app_database_path, timeout=30)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            for day, (open_price, high, low, close) in candles.items():
+                key = day.isoformat()
+                timestamp = datetime.combine(day, time(15, 30), SEOUL).timestamp()
+                updated = connection.execute(
+                    """UPDATE market_snapshots
+                    SET kospi_open=?, kospi_high=?, kospi_low=?, kospi_close=?
+                    WHERE day_key=?""",
+                    (open_price, high, low, close, key),
+                ).rowcount
+                if not updated:
+                    connection.execute(
+                        """INSERT INTO market_snapshots (
+                        day_key,timestamp,kospi_open,kospi_high,kospi_low,kospi_close,
+                        post_count,data_source,imported_at,
+                        keyword_metrics,source_metrics,hourly_metrics,component_metrics
+                        ) VALUES (?,?,?,?,?,?,0,'KRX',?,
+                        CAST('[]' AS BLOB),CAST('[]' AS BLOB),CAST('[]' AS BLOB),CAST('[]' AS BLOB))""",
+                        (key, timestamp, open_price, high, low, close, datetime.now().timestamp()),
+                    )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _number(value: Any) -> float | None:
+        text = str(value or "").replace(",", "").strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
 
     def _upsert_app_database(self, row: Mapping[str, str]) -> None:
         path = self.app_database_path

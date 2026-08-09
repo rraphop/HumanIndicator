@@ -106,6 +106,10 @@ struct FearGreedView: View {
                 latestPerStage[stage] = snapshot
             }
             stageCache = latestPerStage
+            // The viewport has to be positioned from real dates. Doing it in
+            // onAppear ran before this cache existed, leaving the scroll position
+            // at "now" -- outside the data -- so the line had nothing to draw.
+            initializeHistoryViewportIfNeeded(historyCache)
         }
         .navigationTitle("KOSPI 공포·탐욕")
         .fileExporter(isPresented: $exportState.exporting, document: exportState.document,
@@ -339,7 +343,7 @@ struct FearGreedView: View {
                 .chartScrollableAxes(.horizontal)
                 .chartXScale(domain: historyDomain(history, visibleDays: visibleDays))
                 .chartXVisibleDomain(length: (visibleDays + historyHeadroomDays(visibleDays)) * 86_400)
-                .chartScrollPosition(x: $historyScrollPosition)
+                .chartScrollPosition(x: clampedHistoryScroll(history, visibleDays: visibleDays))
                 .chartDateHover(dates: history.map(\.timestamp),
                                 selection: $hoveredHistoryDate,
                                 pinned: $pinnedHistoryDate)
@@ -374,14 +378,33 @@ struct FearGreedView: View {
         return first...max(end, first.addingTimeInterval(86_400))
     }
 
+    /// Keeps the viewport inside the data no matter what the stored scroll
+    /// position says, so the chart can never end up parked where nothing exists.
+    private func clampedHistoryScroll(
+        _ history: [MarketSnapshot], visibleDays: Double
+    ) -> Binding<Date> {
+        Binding(
+            get: {
+                guard let first = history.first?.timestamp, let last = history.last?.timestamp else {
+                    return historyScrollPosition
+                }
+                let latestStart = max(first, last.addingTimeInterval(-visibleDays * 86_400))
+                return min(max(historyScrollPosition, first), latestStart)
+            },
+            set: { historyScrollPosition = $0 }
+        )
+    }
+
     private func renderedHistory(_ history: [MarketSnapshot], visibleDays: Double) -> [MarketSnapshot] {
-        guard history.count > 120 else { return history }
+        guard history.count > 120, let last = history.last?.timestamp else { return history }
+        // Clamp to the data before windowing. A scroll position that has drifted
+        // past the newest day -- which is exactly what an uninitialised viewport
+        // looks like -- would otherwise select nothing and blank the line.
+        let anchor = min(historyScrollPosition, last.addingTimeInterval(-visibleDays * 86_400))
         let buffer = visibleDays * 0.5 * 86_400
-        let start = historyScrollPosition.addingTimeInterval(-buffer)
-        let end = historyScrollPosition.addingTimeInterval(visibleDays * 86_400 + buffer)
+        let start = anchor.addingTimeInterval(-buffer)
+        let end = anchor.addingTimeInterval(visibleDays * 86_400 + buffer)
         let window = history.filter { $0.timestamp >= start && $0.timestamp <= end }
-        // Never hand Charts an empty series just because the scroll position has
-        // not caught up with a freshly loaded history.
         return window.isEmpty ? Array(history.suffix(Int(visibleDays.rounded()))) : window
     }
 
