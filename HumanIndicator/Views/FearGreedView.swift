@@ -28,6 +28,12 @@ struct FearGreedView: View {
     @StateObject private var exportState = FearGreedExportState()
     @State private var hoveredHistoryDate: Date?
     @State private var pinnedHistoryDate: Date?
+    /// Charts re-evaluates the whole view on every hover move, so filtering and
+    /// sorting the full snapshot list there ran on each mouse event. Cache it and
+    /// refresh only when the underlying data actually changes.
+    @State private var historyCache: [MarketSnapshot] = []
+    @State private var overlayCache: [MarketOverlayPoint] = []
+    @State private var stageCache: [FearGreedStage: MarketSnapshot] = [:]
     @State private var showingFormulaSummary = false
     @State private var historyVisibleDays = 60.0
     @State private var historyScrollPosition = Date.now
@@ -36,6 +42,12 @@ struct FearGreedView: View {
     @State private var didInitializeHistoryViewport = false
 
     private var current: MarketSnapshot? { IndicatorEngine.preferredFearGreedSnapshot(in: snapshots) }
+
+    /// Cheap stand-in for "the data changed", so the cache refreshes on a real
+    /// update but not on every hover.
+    private var historySignature: String {
+        "\(snapshots.count)|\(snapshots.last?.dayKey ?? "")|\(snapshots.last?.fearGreedScore ?? -1)"
+    }
 
     /// The day the user clicked on the history chart, if it still exists.
     private var selectedSnapshot: MarketSnapshot? {
@@ -77,6 +89,23 @@ struct FearGreedView: View {
                 }
             }
             .padding(24)
+        }
+        .task(id: historySignature) {
+            historyCache = IndicatorEngine.finalFearGreedSnapshots(in: snapshots)
+            let ordered = snapshots.sorted { $0.timestamp < $1.timestamp }
+            overlayCache = ordered.map { snapshot in
+                MarketOverlayPoint(date: snapshot.timestamp,
+                                   sentiment: snapshot.fearGreedStatus == .final ? snapshot.fearGreedScore : nil,
+                                   kospiOpen: snapshot.kospiOpen, kospiHigh: snapshot.kospiHigh,
+                                   kospiLow: snapshot.kospiLow, kospiClose: snapshot.kospiClose)
+            }
+            var latestPerStage: [FearGreedStage: MarketSnapshot] = [:]
+            for snapshot in ordered where snapshot.fearGreedScore != nil {
+                guard let stage = snapshot.fearGreedStatus?.stage else { continue }
+                if let existing = latestPerStage[stage], existing.timestamp >= snapshot.timestamp { continue }
+                latestPerStage[stage] = snapshot
+            }
+            stageCache = latestPerStage
         }
         .navigationTitle("KOSPI 공포·탐욕")
         .fileExporter(isPresented: $exportState.exporting, document: exportState.document,
@@ -171,17 +200,13 @@ struct FearGreedView: View {
     /// v2.1 잠정치 기준의 세 단계를 나란히 보여 준다. 같은 산식이고 당일 원자료의
     /// 확정 수준만 다르므로, 어느 단계의 값을 보고 있는지가 값 자체만큼 중요하다.
     private var stageSection: some View {
-        let byStage = Dictionary(
-            grouping: snapshots.filter { $0.fearGreedScore != nil && $0.fearGreedStatus != nil },
-            by: { $0.fearGreedStatus!.stage }
-        )
-        return SectionCard(
+        SectionCard(
             "잠정치 → 확정치",
             subtitle: "세 단계 모두 동일한 v2.1 산식이며 당일 원자료의 확정 수준만 다릅니다"
         ) {
             HStack(spacing: 12) {
                 ForEach(FearGreedStage.allCases) { stage in
-                    stageTile(stage, latest: byStage[stage]?.max { $0.timestamp < $1.timestamp })
+                    stageTile(stage, latest: stageCache[stage])
                 }
             }
         }
@@ -237,12 +262,17 @@ struct FearGreedView: View {
     }
 
     private var historySection: some View {
-        let history = IndicatorEngine.finalFearGreedSnapshots(in: snapshots)
+        let history = historyCache
         let hoveredSnapshot = hoveredHistoryDate.flatMap { date in
             history.first { $0.timestamp == date }
         }
         let totalDays = historyTotalDays(history)
         let visibleDays = min(historyVisibleDays, totalDays)
+        // Charts rebuilds every mark on each hover move, so drawing days that are
+        // scrolled out of view costs a full redraw for nothing. Render the visible
+        // window plus half a window of slack on each side, which keeps the line
+        // continuous while dragging.
+        let rendered = renderedHistory(history, visibleDays: visibleDays)
         return SectionCard("전체 이력", subtitle: "마우스 오버로 값 확인 · 차트를 좌우로 드래그하거나 두 손가락으로 가로 스크롤 · 핀치 또는 버튼으로 확대·축소") {
             HStack(spacing: 8) {
                 Label("표시 기간 \(Int(visibleDays.rounded()))일", systemImage: "calendar.day.timeline.leading")
@@ -267,7 +297,7 @@ struct FearGreedView: View {
 
             GeometryReader { geometry in
                 Chart {
-                    ForEach(history, id: \.dayKey) { snapshot in
+                    ForEach(rendered, id: \.dayKey) { snapshot in
                         if let score = snapshot.fearGreedScore {
                             AreaMark(x: .value("날짜", snapshot.timestamp), yStart: .value("최소", 0), yEnd: .value("지수", score))
                                 .foregroundStyle(.linearGradient(colors: [.orange.opacity(0.4), .orange.opacity(0.03)], startPoint: .top, endPoint: .bottom))
@@ -342,6 +372,17 @@ struct FearGreedView: View {
         }
         let end = last.addingTimeInterval(historyHeadroomDays(visibleDays) * 86_400)
         return first...max(end, first.addingTimeInterval(86_400))
+    }
+
+    private func renderedHistory(_ history: [MarketSnapshot], visibleDays: Double) -> [MarketSnapshot] {
+        guard history.count > 120 else { return history }
+        let buffer = visibleDays * 0.5 * 86_400
+        let start = historyScrollPosition.addingTimeInterval(-buffer)
+        let end = historyScrollPosition.addingTimeInterval(visibleDays * 86_400 + buffer)
+        let window = history.filter { $0.timestamp >= start && $0.timestamp <= end }
+        // Never hand Charts an empty series just because the scroll position has
+        // not caught up with a freshly loaded history.
+        return window.isEmpty ? Array(history.suffix(Int(visibleDays.rounded()))) : window
     }
 
     private func historyTotalDays(_ history: [MarketSnapshot]) -> Double {
@@ -452,15 +493,14 @@ struct FearGreedView: View {
     }
 
     private var combinedSection: some View {
-        let ordered = snapshots.sorted { $0.timestamp < $1.timestamp }
-        let points = ordered.map { snapshot in
-            MarketOverlayPoint(date: snapshot.timestamp,
-                               sentiment: snapshot.fearGreedStatus == .final ? snapshot.fearGreedScore : nil,
-                               kospiOpen: snapshot.kospiOpen, kospiHigh: snapshot.kospiHigh,
-                               kospiLow: snapshot.kospiLow, kospiClose: snapshot.kospiClose)
-        }
-        return SectionCard("공포·탐욕과 KOSPI", subtitle: "좌측: 공포·탐욕 0~100 · 우측: 실제 KOSPI 가격 · 선과 OHLC를 각각 마우스 오버") {
-            DualAxisCandlestickChart(points: points, sentimentName: "공포·탐욕", sentimentColor: .orange)
+        // Sorting and mapping every snapshot here ran on each hover move, because
+        // the hover state lives on this view. Both are cached instead.
+        let points = overlayCache
+        return SectionCard("공포·탐욕과 KOSPI", subtitle: "좌측: 공포·탐욕 0~100 · 우측: 실제 KOSPI 가격 · 마우스 오버로 값 확인 · 날짜를 클릭하면 아래에 그날의 구성요소가 표시됩니다") {
+            DualAxisCandlestickChart(
+                points: points, sentimentName: "공포·탐욕", sentimentColor: .orange,
+                pinnedDate: $pinnedHistoryDate
+            )
         }
     }
 

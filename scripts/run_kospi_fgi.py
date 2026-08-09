@@ -28,6 +28,8 @@ from collectors.krx_stock_collector import KRXStockCollector
 from collectors.krx_vkopsi_collector import KRXVKOSPICollector
 from collectors.playwright_fallback import KRXPlaywrightDownloadFallback
 from collectors.remote_raw_collector import RemoteRawCollector
+from collectors.toss_client import TossOpenAPIClient
+from collectors.toss_collector import TossBrokerageCollector
 from services.chart_refresher import ChartRefresher
 from services.pipeline import DailyFGIPipeline
 from services.raw_data_validator import ADVISORY_STATUSES, REQUIRED_FIELDS, RawDataValidator
@@ -274,6 +276,14 @@ def main() -> int:
             "bond_index": BondIndexCollector(client, dataset=krx["bond_index_dataset"], query_parameters=krx["bond_index_query"], series_id=krx["bond_index_series_id"]),
             "ecos_rate": ECOSRateCollector(),
         }
+        # 증권사 보조 자료원은 KRX가 아직 공개하지 않은 당일 값만 메운다. KRX
+        # 수집기보다 뒤에 두어, 같은 필드에 KRX 확정값이 이미 있으면 그것이 남는다.
+        toss = TossOpenAPIClient(
+            os.environ.get("TOSS_CLIENT_ID", ""),
+            os.environ.get("TOSS_CLIENT_SECRET", ""),
+        )
+        if toss.is_configured:
+            collectors["toss_brokerage"] = TossBrokerageCollector(toss, intraday=args.intraday)
     app_db = discover_app_database(args.app_db)
     chart_refresher = ChartRefresher(writer, app_database_path=app_db)
     pipeline = DailyFGIPipeline(

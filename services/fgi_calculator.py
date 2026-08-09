@@ -254,6 +254,8 @@ class FGICalculator:
                 s4_provisional=(
                     target_date in getattr(self, "_s4_provisional_dates", set())
                     or target_date in getattr(self, "_vkospi_backup_dates", set())
+                    # 공식 확정값이 아닌 원자료가 하나라도 쓰였으면 잠정치다.
+                    or bool(getattr(self, "_unofficial_fields", set()))
                 ),
                 intraday=intraday,
             ),
@@ -296,14 +298,22 @@ class FGICalculator:
         `provisional_intraday` records -- and it can never write a final.
         """
 
-        accepted = {"final", "provisional_intraday"} if intraday else {"final"}
+        # `provisional_close` is a real closing value from a supplementary source
+        # such as a brokerage: usable after the close, but not yet the exchange's
+        # own confirmation, so it can never leave the day marked final.
+        accepted = {"final", "provisional_close"}
+        if intraday:
+            accepted.add("provisional_intraday")
         row: dict[str, Decimal] = {}
+        self._unofficial_fields: set[str] = set()
         for record in records:
             if record.date != target_date or record.field not in self.input_fields:
                 continue
             if record.status not in accepted or record.value is None:
                 continue
             row[record.field] = record.value if isinstance(record.value, Decimal) else Decimal(str(record.value))
+            if record.status != "final":
+                self._unofficial_fields.add(record.field)
         return row
 
     def _daily_rows(self, records: Sequence[CollectorRecord]) -> dict[date, dict[str, Decimal]]:

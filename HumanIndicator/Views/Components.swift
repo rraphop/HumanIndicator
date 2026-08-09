@@ -338,6 +338,9 @@ struct DualAxisCandlestickChart: View {
     let sentimentName: String
     let sentimentColor: Color
     let height: CGFloat
+    /// Clicking a session pins it so the detail panels below can follow this
+    /// chart just as they follow the history chart.
+    var pinnedDate: Binding<Date?>?
 
     private static let day: TimeInterval = 86_400
     private static let defaultVisibleDuration = day * 120
@@ -352,7 +355,8 @@ struct DualAxisCandlestickChart: View {
     @State private var lockedKospiDomain: ClosedRange<Double>?
 
     init(points: [MarketOverlayPoint], sentimentName: String, sentimentColor: Color,
-         height: CGFloat = 310) {
+         height: CGFloat = 310, pinnedDate: Binding<Date?>? = nil) {
+        self.pinnedDate = pinnedDate
         self.points = points.sorted { $0.date < $1.date }
         self.sentimentName = sentimentName
         self.sentimentColor = sentimentColor
@@ -560,6 +564,12 @@ struct DualAxisCandlestickChart: View {
                     }
             }
 
+            if let pinned = pinnedDate?.wrappedValue {
+                RuleMark(x: .value("선택 고정", pinned))
+                    .foregroundStyle(sentimentColor.opacity(0.85))
+                    .lineStyle(StrokeStyle(lineWidth: 1.5))
+            }
+
             ForEach(hoveredTarget.map { [$0] } ?? []) { target in
                 PointMark(x: .value("선택 날짜", target.date),
                           y: .value("선택 값", hoverChartY(for: target)))
@@ -601,6 +611,15 @@ struct DualAxisCandlestickChart: View {
                             hoveredTarget = nil
                         }
                     }
+                    .simultaneousGesture(
+                        SpatialTapGesture().onEnded { value in
+                            guard let pinnedDate,
+                                  let day = nearestSession(to: value.location, proxy: proxy, geometry: geometry)
+                            else { return }
+                            // 같은 날을 다시 누르면 고정을 푼다.
+                            pinnedDate.wrappedValue = pinnedDate.wrappedValue == day ? nil : day
+                        }
+                    )
             }
         }
         .overlay {
@@ -613,6 +632,17 @@ struct DualAxisCandlestickChart: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
             }
         }
+    }
+
+    /// Session nearest the click, so a tap between marks still selects a day.
+    private func nearestSession(to location: CGPoint, proxy: ChartProxy, geometry: GeometryProxy) -> Date? {
+        guard let plotFrame = proxy.plotFrame else { return nil }
+        let frame = geometry[plotFrame]
+        guard frame.contains(location) else { return nil }
+        guard let value: Date = proxy.value(atX: location.x - frame.minX) else { return nil }
+        return datedPoints.min {
+            abs($0.date.timeIntervalSince(value)) < abs($1.date.timeIntervalSince(value))
+        }?.date
     }
 
     private func updateHover(at location: CGPoint, proxy: ChartProxy, geometry: GeometryProxy) {

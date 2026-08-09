@@ -230,6 +230,17 @@ struct FGIAutomationService {
            !authKey.isEmpty {
             environment["KRX_OPEN_API_AUTH_KEY"] = authKey
         }
+        // 증권사 자격증명은 `id:secret` 한 줄로 보관하고 자식 프로세스 환경으로만
+        // 전달한다. 파일이나 명령줄에는 남지 않는다.
+        if let credential = KeychainStore.read(account: BrokerageProvider.toss.keychainAccount)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !credential.isEmpty {
+            let parts = credential.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2 {
+                environment["TOSS_CLIENT_ID"] = String(parts[0]).trimmingCharacters(in: .whitespaces)
+                environment["TOSS_CLIENT_SECRET"] = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            }
+        }
 
         let result = try await Self.executePython(
             arguments: arguments,

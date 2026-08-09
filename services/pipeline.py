@@ -43,6 +43,12 @@ class DailyFGIPipeline:
         "krx_vkopsi": ("vkospi",),
         "bond_index": ("ktb_total_return_index",),
         "ecos_rate": ("government_bond_3y_yield", "corporate_aa_3y_yield", "corporate_bbb_3y_yield"),
+        # 증권사는 지수·종목 집계만 제공한다. 옵션·VKOSPI·국고채 TR은 엔드포인트가
+        # 없어 실패해도 결측 자리표시자를 만들 필드가 아니다.
+        "toss_brokerage": (
+            "kospi_close", "eligible_kospi_count", "new_high_count",
+            "new_low_count", "advances", "declines", "unchanged",
+        ),
         "remote_raw": tuple(sorted({
             "kospi_close", "kospi200_close", "new_high_count", "new_low_count",
             "eligible_kospi_count", "advances", "declines", "put_option_value",
