@@ -20,6 +20,8 @@ struct DashboardView: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @EnvironmentObject private var store: SnapshotStore
     @State private var hoveredTrendDate: Date?
+    @State private var trendScrollPosition = Date.distantPast
+    private static let trendWindow: TimeInterval = 30 * 86_400
 
     private var latest: MarketSnapshot? { snapshots.first }
     private var latestFearGreed: MarketSnapshot? { IndicatorEngine.preferredFearGreedSnapshot(in: snapshots) }
@@ -116,7 +118,8 @@ struct DashboardView: View {
     }
 
     private var trendSection: some View {
-        let history = Array(snapshots.prefix(30).reversed())
+        // 전 기간을 담되 30일 창으로 보여 준다. 두 손가락 좌우 스크롤로 이동한다.
+        let history = snapshots.sorted { $0.timestamp < $1.timestamp }
         let humanPoints = history.compactMap { snapshot in
             snapshot.humanScore.map { DashboardTrendPoint(date: snapshot.timestamp, value: $0) }
         }
@@ -128,7 +131,8 @@ struct DashboardView: View {
             history.first { $0.timestamp == date }
         }
         let hoveredPoint = hoveredSnapshot.flatMap(makeHoverPoint)
-        return SectionCard("최근 30일", subtitle: "인간지표 최종 점수와 공포·탐욕 지수") {
+        return SectionCard("30일 추이", subtitle: "인간지표 최종 점수와 공포·탐욕 지수 · 두 손가락 좌우 스크롤로 이동") {
+            GeometryReader { geometry in
             Chart {
                 ForEach(humanPoints) { point in
                     LineMark(x: .value("날짜", point.date), y: .value("지수", point.value), series: .value("지표", "인간지표"))
@@ -166,13 +170,39 @@ struct DashboardView: View {
             .chartXScale(domain: trendDomain(history))
             .chartYScale(domain: 0...100)
             .chartYAxis { AxisMarks(position: .leading, values: [0, 20, 40, 50, 60, 80, 100]) }
+            .chartScrollableAxes(.horizontal)
+            .chartXVisibleDomain(length: Self.trendWindow)
+            .chartScrollPosition(x: $trendScrollPosition)
             .chartDateHover(dates: history.map(\.timestamp), selection: $hoveredTrendDate)
+            .background {
+                HorizontalScrollEventMonitor { delta in
+                    scrollTrend(by: delta, plotWidth: geometry.size.width, history: history)
+                }
+            }
+            }
             .frame(height: 260)
         }
+        .onAppear { alignTrendToLatest(history) }
     }
 
     /// Keep the newest point clear of the frame edge. This chart does not
     /// scroll, so the margin is only there to make the last day readable.
+    private func alignTrendToLatest(_ history: [MarketSnapshot]) {
+        guard trendScrollPosition == .distantPast, let last = history.last?.timestamp,
+              let first = history.first?.timestamp else { return }
+        trendScrollPosition = max(first, last.addingTimeInterval(-Self.trendWindow))
+    }
+
+    private func scrollTrend(by horizontalDelta: CGFloat, plotWidth: CGFloat,
+                             history: [MarketSnapshot]) {
+        guard let first = history.first?.timestamp, let last = history.last?.timestamp else { return }
+        let latestStart = max(first, last.addingTimeInterval(-Self.trendWindow))
+        guard first < latestStart else { return }
+        let shift = -Double(horizontalDelta / max(plotWidth, 1)) * Self.trendWindow
+        hoveredTrendDate = nil
+        trendScrollPosition = min(max(trendScrollPosition.addingTimeInterval(shift), first), latestStart)
+    }
+
     private func trendDomain(_ history: [MarketSnapshot]) -> ClosedRange<Date> {
         guard let first = history.first?.timestamp, let last = history.last?.timestamp else {
             let now = Date.now

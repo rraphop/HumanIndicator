@@ -425,7 +425,7 @@ struct HumanDetailView: View {
                                kospiLow: snapshot.kospiLow, kospiClose: snapshot.kospiClose)
         }
         return SectionCard("인간지표와 KOSPI", subtitle: "좌측: 인간지표 0~100 · 우측: 실제 KOSPI 가격 · 선과 OHLC를 각각 마우스 오버") {
-            DualAxisCandlestickChart(points: points, sentimentName: "인간지표", sentimentColor: .teal)
+            DualAxisCandlestickChart(series: MarketOverlaySeries(points), sentimentName: "인간지표", sentimentColor: .teal)
         }
     }
 }

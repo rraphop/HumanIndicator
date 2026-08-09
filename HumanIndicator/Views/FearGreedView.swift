@@ -32,8 +32,9 @@ struct FearGreedView: View {
     /// sorting the full snapshot list there ran on each mouse event. Cache it and
     /// refresh only when the underlying data actually changes.
     @State private var historyCache: [MarketSnapshot] = []
-    @State private var overlayCache: [MarketOverlayPoint] = []
+    @State private var overlayCache = MarketOverlaySeries([])
     @State private var stageCache: [FearGreedStage: MarketSnapshot] = [:]
+    @State private var changesCache = FearGreedChange(daily: nil, weekly: nil, monthly: nil)
     @State private var showingFormulaSummary = false
     @State private var historyVisibleDays = 60.0
     @State private var historyScrollPosition = Date.now
@@ -41,7 +42,10 @@ struct FearGreedView: View {
     @State private var historyDragStartPosition: Date?
     @State private var didInitializeHistoryViewport = false
 
-    private var current: MarketSnapshot? { IndicatorEngine.preferredFearGreedSnapshot(in: snapshots) }
+    /// Settled derivations, refreshed only when the data changes. Reading them
+    /// straight from `snapshots` re-scanned thousands of sessions on every hover,
+    /// because hovering the history chart re-evaluates this whole view.
+    private var current: MarketSnapshot? { historyCache.last }
 
     /// Cheap stand-in for "the data changed", so the cache refreshes on a real
     /// update but not on every hover.
@@ -52,10 +56,9 @@ struct FearGreedView: View {
     /// The day the user clicked on the history chart, if it still exists.
     private var selectedSnapshot: MarketSnapshot? {
         guard let pinnedHistoryDate else { return nil }
-        return IndicatorEngine.finalFearGreedSnapshots(in: snapshots)
-            .first { $0.timestamp == pinnedHistoryDate }
+        return historyCache.first { $0.timestamp == pinnedHistoryDate }
     }
-    private var changes: FearGreedChange { IndicatorEngine.fearGreedChanges(in: snapshots) }
+    private var changes: FearGreedChange { changesCache }
     private let formulaSummaries = [
         FearGreedFormulaSummary(id: "S1", name: "시장 모멘텀", formula: "KOSPI 종가 ÷ 125일 이동평균", isInverted: false, sourceOrganization: "한국거래소"),
         FearGreedFormulaSummary(id: "S2", name: "주가 강세", formula: "(52주 신고가 종목 수 − 신저가 종목 수) ÷ 유효 종목 수", isInverted: false, sourceOrganization: "한국거래소"),
@@ -93,12 +96,12 @@ struct FearGreedView: View {
         .task(id: historySignature) {
             historyCache = IndicatorEngine.finalFearGreedSnapshots(in: snapshots)
             let ordered = snapshots.sorted { $0.timestamp < $1.timestamp }
-            overlayCache = ordered.map { snapshot in
+            overlayCache = MarketOverlaySeries(ordered.map { snapshot in
                 MarketOverlayPoint(date: snapshot.timestamp,
                                    sentiment: snapshot.fearGreedStatus == .final ? snapshot.fearGreedScore : nil,
                                    kospiOpen: snapshot.kospiOpen, kospiHigh: snapshot.kospiHigh,
                                    kospiLow: snapshot.kospiLow, kospiClose: snapshot.kospiClose)
-            }
+            })
             var latestPerStage: [FearGreedStage: MarketSnapshot] = [:]
             for snapshot in ordered where snapshot.fearGreedScore != nil {
                 guard let stage = snapshot.fearGreedStatus?.stage else { continue }
@@ -106,6 +109,7 @@ struct FearGreedView: View {
                 latestPerStage[stage] = snapshot
             }
             stageCache = latestPerStage
+            changesCache = IndicatorEngine.fearGreedChanges(in: snapshots)
             // The viewport has to be positioned from real dates. Doing it in
             // onAppear ran before this cache existed, leaving the scroll position
             // at "now" -- outside the data -- so the line had nothing to draw.
@@ -521,7 +525,7 @@ struct FearGreedView: View {
         let points = overlayCache
         return SectionCard("공포·탐욕과 KOSPI", subtitle: "좌측: 공포·탐욕 0~100 · 우측: 실제 KOSPI 가격 · 마우스 오버로 값 확인 · 날짜를 클릭하면 아래에 그날의 구성요소가 표시됩니다") {
             DualAxisCandlestickChart(
-                points: points, sentimentName: "공포·탐욕", sentimentColor: .orange,
+                series: points, sentimentName: "공포·탐욕", sentimentColor: .orange,
                 pinnedDate: $pinnedHistoryDate
             )
         }

@@ -128,6 +128,42 @@ struct SectionCard<Content: View>: View {
     }
 }
 
+/// Everything the overlay chart draws, derived once from settled sessions.
+///
+/// The chart view is reconstructed whenever its parent re-evaluates -- which the
+/// parent does on every hover of the history chart above it -- so deriving these
+/// in the view's initialiser walked a decade of sessions on each mouse move.
+/// Building them here lets the caller keep them for as long as the data is
+/// unchanged.
+struct MarketOverlaySeries {
+    let points: [MarketOverlayPoint]
+    let sentiment: [DatedChartValue]
+    let candles: [KospiCandlePoint]
+    let hasCandles: Bool
+    let missingOHLCCount: Int
+    let lastSentimentDate: Date?
+
+    init(_ unordered: [MarketOverlayPoint]) {
+        let points = zip(unordered, unordered.dropFirst()).allSatisfy { $0.date <= $1.date }
+            ? unordered
+            : unordered.sorted { $0.date < $1.date }
+        self.points = points
+        self.sentiment = points.compactMap { point in
+            point.sentiment.map { DatedChartValue(date: point.date, value: $0) }
+        }
+        self.candles = points.compactMap { point in
+            guard let open = point.kospiOpen, let high = point.kospiHigh,
+                  let low = point.kospiLow, let close = point.kospiClose else { return nil }
+            return KospiCandlePoint(date: point.date, open: open, high: high, low: low, close: close)
+        }
+        self.hasCandles = !self.candles.isEmpty
+        self.missingOHLCCount = points.reduce(into: 0) { total, point in
+            if !point.hasCandle && point.kospiClose != nil { total += 1 }
+        }
+        self.lastSentimentDate = self.sentiment.last?.date
+    }
+}
+
 struct MarketOverlayPoint: Identifiable {
     let date: Date
     let sentiment: Double?
@@ -293,13 +329,13 @@ final class HorizontalScrollMonitoringView: NSView {
     }
 }
 
-private struct DatedChartValue: Identifiable {
+struct DatedChartValue: Identifiable {
     let date: Date
     let value: Double
     var id: Date { date }
 }
 
-private struct KospiCandlePoint: Identifiable {
+struct KospiCandlePoint: Identifiable {
     let date: Date
     let open: Double
     let high: Double
@@ -334,19 +370,20 @@ private struct CombinedChartHoverCandidate {
 /// 두 Chart의 plot 영역과 날짜 domain을 동일하게 겹쳐 서로 다른 Y축을 구현한다.
 /// 좌측은 심리지표 0...100, 우측은 실제 KOSPI OHLC 가격이다.
 struct DualAxisCandlestickChart: View {
-    let points: [MarketOverlayPoint]
+    /// Already-derived series. Nothing is computed from the raw points here,
+    /// because this view is rebuilt on every hover of the chart above it.
+    let series: MarketOverlaySeries
     let sentimentName: String
     let sentimentColor: Color
     let height: CGFloat
     /// Clicking a session pins it so the detail panels below can follow this
     /// chart just as they follow the history chart.
     var pinnedDate: Binding<Date?>?
-    private let candleSummary: (hasAny: Bool, missing: Int)
-    /// Drawable series, built once. Past sessions are settled, so nothing here
-    /// changes as the user hovers or scrolls -- only the slice does.
-    private let sentimentSeries: [DatedChartValue]
-    private let candleSeries: [KospiCandlePoint]
-    private let lastSentimentDate: Date?
+
+    private var points: [MarketOverlayPoint] { series.points }
+    private var sentimentSeries: [DatedChartValue] { series.sentiment }
+    private var candleSeries: [KospiCandlePoint] { series.candles }
+    private var lastSentimentDate: Date? { series.lastSentimentDate }
 
     private static let day: TimeInterval = 86_400
     private static let defaultVisibleDuration = day * 120
@@ -360,36 +397,16 @@ struct DualAxisCandlestickChart: View {
     @State private var dragStartPosition: Date?
     @State private var lockedKospiDomain: ClosedRange<Double>?
 
-    init(points: [MarketOverlayPoint], sentimentName: String, sentimentColor: Color,
+    init(series: MarketOverlaySeries, sentimentName: String, sentimentColor: Color,
          height: CGFloat = 310, pinnedDate: Binding<Date?>? = nil) {
+        self.series = series
         self.pinnedDate = pinnedDate
-        // Callers already hand these over in date order. Re-sorting a decade of
-        // sessions on every re-render cost far more than checking first.
-        let ordered = zip(points, points.dropFirst()).allSatisfy { $0.date <= $1.date }
-            ? points
-            : points.sorted { $0.date < $1.date }
-        self.points = ordered
-        self.candleSummary = (
-            hasAny: ordered.contains(where: \.hasCandle),
-            missing: ordered.reduce(into: 0) { total, point in
-                if !point.hasCandle && point.kospiClose != nil { total += 1 }
-            }
-        )
-        self.sentimentSeries = ordered.compactMap { point in
-            point.sentiment.map { DatedChartValue(date: point.date, value: $0) }
-        }
-        self.candleSeries = ordered.compactMap { point in
-            guard let open = point.kospiOpen, let high = point.kospiHigh,
-                  let low = point.kospiLow, let close = point.kospiClose else { return nil }
-            return KospiCandlePoint(date: point.date, open: open, high: high, low: low, close: close)
-        }
-        self.lastSentimentDate = ordered.last { $0.sentiment != nil }?.date
         self.sentimentName = sentimentName
         self.sentimentColor = sentimentColor
         self.height = height
 
-        let first = ordered.first?.date ?? .now
-        let last = ordered.last?.date ?? first.addingTimeInterval(Self.day)
+        let first = series.points.first?.date ?? .now
+        let last = series.points.last?.date ?? first.addingTimeInterval(Self.day)
         let latestStart = last.addingTimeInterval(-Self.defaultVisibleDuration)
         _scrollPosition = State(initialValue: max(first, latestStart))
     }
@@ -498,10 +515,8 @@ struct DualAxisCandlestickChart: View {
         max(2, min(9, 520 / CGFloat(max(visibleDatedPoints.count, 1)) * 0.62))
     }
 
-    // Neither depends on the scroll position, so they are settled once in init
-    // rather than rescanning the whole series on every hover.
-    private var hasCandles: Bool { candleSummary.hasAny }
-    private var missingOHLCCount: Int { candleSummary.missing }
+    private var hasCandles: Bool { series.hasCandles }
+    private var missingOHLCCount: Int { series.missingOHLCCount }
     private var latestSentimentDate: Date? { lastSentimentDate }
 
     // Settled sessions never change, so the drawable series are built once and
@@ -553,6 +568,13 @@ struct DualAxisCandlestickChart: View {
                     combinedChart
                     .contentShape(Rectangle())
                     .simultaneousGesture(chartDragGesture(plotWidth: geometry.size.width))
+                    .background {
+                        // 트랙패드 두 손가락 좌우 스크롤. 세로 ScrollView 안에서도
+                        // 가로 성분만 이 차트가 가져간다.
+                        HorizontalScrollEventMonitor { delta in
+                            scrollByTrackpad(delta, plotWidth: geometry.size.width)
+                        }
+                    }
                     .overlay(alignment: .leading) { Rectangle().fill(.separator).frame(width: 1) }
                     .overlay(alignment: .trailing) { Rectangle().fill(.separator).frame(width: 1) }
                 }
@@ -878,6 +900,16 @@ struct DualAxisCandlestickChart: View {
                 magnificationStartPosition = nil
                 lockedKospiDomain = nil
             }
+    }
+
+    private func scrollByTrackpad(_ horizontalDelta: CGFloat, plotWidth: CGFloat) {
+        guard visibleDuration < dataDuration else { return }
+        let fraction = Double(horizontalDelta / max(plotWidth, 1))
+        hoveredTarget = nil
+        scrollPosition = clampedScrollPosition(
+            scrollPosition.addingTimeInterval(-fraction * visibleDuration),
+            duration: visibleDuration
+        )
     }
 
     private func chartDragGesture(plotWidth: CGFloat) -> some Gesture {
