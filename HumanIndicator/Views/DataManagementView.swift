@@ -348,6 +348,8 @@ struct DataManagementView: View {
                     Label("외부 게시물 원문·닉네임은 영구 저장하거나 화면에 노출하지 않음", systemImage: "eye.slash.fill")
                     Label("API 키는 UserDefaults나 파일이 아닌 macOS Keychain에 저장", systemImage: "lock.shield.fill")
                 }
+
+                releaseHistorySection
             }
             .padding(24)
         }
@@ -390,6 +392,66 @@ struct DataManagementView: View {
         .onChange(of: brokerageProviderID) { _, _ in
             // 증권사마다 자격증명이 따로 저장되므로 선택이 바뀌면 다시 읽는다.
             loadBrokerageCredential()
+        }
+    }
+
+    private var releaseHistorySection: some View {
+        let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
+        return SectionCard("업데이트 내역", subtitle: "현재 설치된 버전 \(current)") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("버전 규칙").font(.subheadline.weight(.semibold))
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
+                    GridRow {
+                        Text("자리").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Text("의미").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Text("예").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    }
+                    Divider().gridCellUnsizedAxes(.horizontal)
+                    ForEach(ReleaseHistory.scheme, id: \.position) { rule in
+                        GridRow {
+                            Text(rule.position).font(.caption.weight(.semibold)).gridColumnAlignment(.leading)
+                            Text(rule.meaning).font(.caption).foregroundStyle(.secondary)
+                            Text(rule.example).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .background(Color.secondary.opacity(0.07),
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(ReleaseHistory.notes) { note in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(note.version)
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                            Text(note.kind.rawValue)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 7).padding(.vertical, 3)
+                                .background(note.kind.color.opacity(0.15), in: Capsule())
+                                .foregroundStyle(note.kind.color)
+                            if note.version == current {
+                                Label("설치됨", systemImage: "checkmark.circle.fill")
+                                    .font(.caption2.weight(.semibold)).foregroundStyle(.green)
+                            }
+                            Spacer()
+                            Text(note.date).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                        Text(note.summary).font(.callout.weight(.medium))
+                        ForEach(Array(note.details.enumerated()), id: \.offset) { _, line in
+                            HStack(alignment: .top, spacing: 6) {
+                                Text("·").foregroundStyle(.secondary)
+                                Text(line).font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
         }
     }
 

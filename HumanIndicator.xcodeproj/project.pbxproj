@@ -16,6 +16,7 @@
 		A00100000000000000000008 /* ExportService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00100000000000000000008 /* ExportService.swift */; };
 		A00100000000000000000009 /* AppViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00100000000000000000009 /* AppViewModel.swift */; };
 		A00100000000000000000010 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00100000000000000000010 /* Components.swift */; };
+		A00100000000000000000031 /* ReleaseNotes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00100000000000000000031 /* ReleaseNotes.swift */; };
 		A00100000000000000000011 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00100000000000000000011 /* RootView.swift */; };
 		A00100000000000000000012 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00100000000000000000012 /* DashboardView.swift */; };
 		A00100000000000000000013 /* HumanDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00100000000000000000013 /* HumanDetailView.swift */; };
@@ -50,6 +51,7 @@
 		B00100000000000000000008 /* ExportService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExportService.swift; sourceTree = "<group>"; };
 		B00100000000000000000009 /* AppViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppViewModel.swift; sourceTree = "<group>"; };
 		B00100000000000000000010 /* Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
+		B00100000000000000000031 /* ReleaseNotes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReleaseNotes.swift; sourceTree = "<group>"; };
 		B00100000000000000000011 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		B00100000000000000000012 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
 		B00100000000000000000013 /* HumanDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HumanDetailView.swift; sourceTree = "<group>"; };
@@ -120,6 +122,7 @@
 			isa = PBXGroup;
 			children = (
 				B00100000000000000000010 /* Components.swift */,
+				B00100000000000000000031 /* ReleaseNotes.swift */,
 				B00100000000000000000011 /* RootView.swift */,
 				B00100000000000000000012 /* DashboardView.swift */,
 				B00100000000000000000013 /* HumanDetailView.swift */,
@@ -212,7 +215,7 @@
 				A00100000000000000000003 /* IndicatorEngine.swift in Sources */, A00100000000000000000004 /* SentimentAnalyzer.swift in Sources */,
 				A00100000000000000000005 /* DataImporter.swift in Sources */, A00100000000000000000006 /* RemoteAPIClient.swift in Sources */,
 				A00100000000000000000007 /* KeychainStore.swift in Sources */, A00100000000000000000008 /* ExportService.swift in Sources */,
-				A00100000000000000000009 /* AppViewModel.swift in Sources */, A00100000000000000000010 /* Components.swift in Sources */,
+				A00100000000000000000009 /* AppViewModel.swift in Sources */, A00100000000000000000010 /* Components.swift in Sources */, A00100000000000000000031 /* ReleaseNotes.swift in Sources */,
 				A00100000000000000000011 /* RootView.swift in Sources */, A00100000000000000000012 /* DashboardView.swift in Sources */,
 				A00100000000000000000013 /* HumanDetailView.swift in Sources */, A00100000000000000000014 /* FearGreedView.swift in Sources */,
 				A00100000000000000000015 /* DataManagementView.swift in Sources */,

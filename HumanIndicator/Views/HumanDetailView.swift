@@ -22,15 +22,71 @@ private enum HumanDetailTab: String, CaseIterable, Identifiable {
     }
 }
 
+/// 하루치 인간지표 파생값.
+///
+/// 감정 비율·시간대·키워드·출처는 그날이 지나면 더 바뀌지 않는다. 스냅샷은 이
+/// 값들을 BLOB으로 들고 있다가 접근할 때마다 JSON을 다시 해석하는데, 화면이
+/// 마우스 움직임마다 다시 그려지므로 그 해석이 반복된다. 고른 날짜에 대해 한
+/// 번만 풀어 두고 그대로 쓴다.
+private struct HumanDayCache {
+    let dayKey: String
+    let slices: [RatioSlice]
+    let hourly: [HourlyMetric]
+    let hourlyCounted: Int
+    let hourlyBusiest: HourlyMetric?
+    let keywords: [KeywordMetric]
+    let sources: [SourceMetric]
+    let postCount: Int
+
+    init(_ snapshot: MarketSnapshot) {
+        dayKey = snapshot.dayKey
+        slices = [
+            RatioSlice(name: "긍정", value: snapshot.positiveRatio ?? 0, color: .green),
+            RatioSlice(name: "중립", value: snapshot.neutralRatio ?? 0, color: .gray),
+            RatioSlice(name: "부정", value: snapshot.negativeRatio ?? 0, color: .red),
+        ]
+        let metrics = snapshot.hourly
+        hourly = metrics
+        hourlyCounted = metrics.reduce(0) { $0 + $1.count }
+        hourlyBusiest = metrics.max { $0.count < $1.count }
+        keywords = snapshot.keywords
+            .filter { $0.count > 0 || ($0.previousCount ?? 0) > 0 || ($0.change ?? 0) != 0 }
+            .sorted {
+                let left = abs($0.change ?? 0), right = abs($1.change ?? 0)
+                return left == right ? $0.count > $1.count : left > right
+            }
+        sources = snapshot.sources.sorted { $0.contribution > $1.contribution }
+        postCount = snapshot.postCount
+    }
+}
+
 struct HumanDetailView: View {
     let snapshots: [MarketSnapshot]
     @State private var selectedTab: HumanDetailTab = .indicator
     @State private var hoveredTab: HumanDetailTab?
+    /// 그래프에서 고른 날짜. 비어 있으면 최신일을 본다.
+    @State private var pinnedDate: Date?
+    /// 상세 탭에서 직접 입력한 날짜 (yyyy-MM-dd)
+    @State private var detailDateText = ""
+    /// 하루치 파생값은 확정되면 바뀌지 않는다. 스냅샷의 BLOB을 매번 다시
+    /// 해석하지 않도록 고른 날짜에 대해 한 번만 풀어 둔다.
+    @State private var dayCache: HumanDayCache?
+    @State private var overlayCache = MarketOverlaySeries([])
 
     private var latest: MarketSnapshot? {
         snapshots.first { $0.humanScore != nil || $0.humanRawScore != nil }
     }
     private var accuracies: [AccuracyMetric] { IndicatorEngine.accuracies(in: snapshots) }
+
+    /// 표시 대상 스냅샷. 고른 날짜가 있으면 그날, 없으면 최신일.
+    private var displayed: MarketSnapshot? {
+        guard let pinnedDate else { return latest }
+        return snapshots.first { $0.timestamp == pinnedDate } ?? latest
+    }
+
+    private var snapshotSignature: String {
+        "\(snapshots.count)|\(pinnedDate?.timeIntervalSince1970 ?? -1)"
+    }
 
     var body: some View {
         Group {
@@ -40,7 +96,7 @@ struct HumanDetailView: View {
                     tabBar
 
                     ScrollView {
-                        selectedTabContent(latest)
+                        selectedTabContent(displayed ?? latest)
                             .padding(24)
                     }
                     .id(selectedTab)
@@ -53,6 +109,15 @@ struct HumanDetailView: View {
             }
         }
         .navigationTitle("인간지표 상세")
+        .task(id: snapshotSignature) {
+            if let snapshot = displayed { dayCache = HumanDayCache(snapshot) }
+            overlayCache = MarketOverlaySeries(
+                snapshots.sorted { $0.timestamp < $1.timestamp }.map { snapshot in
+                    MarketOverlayPoint(date: snapshot.timestamp, sentiment: snapshot.humanScore,
+                                       kospiOpen: snapshot.kospiOpen, kospiHigh: snapshot.kospiHigh,
+                                       kospiLow: snapshot.kospiLow, kospiClose: snapshot.kospiClose)
+                })
+        }
     }
 
     private func header(_ snapshot: MarketSnapshot) -> some View {
@@ -132,11 +197,80 @@ struct HumanDetailView: View {
         .accessibilityValue(isSelected ? "선택됨" : "")
     }
 
+    /// 어느 날짜를 보고 있는지 분명히 한다. 고정하지 않으면 과거 날짜의 값이
+    /// 최신값처럼 읽힌다.
+    @ViewBuilder
+    private func selectedDateBanner(_ snapshot: MarketSnapshot) -> some View {
+        let isPinned = pinnedDate != nil
+        HStack(spacing: 8) {
+            Label("\(snapshot.dayKey) 기준\(isPinned ? "" : " · 최신일")",
+                  systemImage: isPinned ? "pin.fill" : "clock.badge.checkmark")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(isPinned ? Color.teal : Color.secondary)
+            if let score = snapshot.humanScore {
+                Text(score, format: .number.precision(.fractionLength(1)))
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.teal)
+            }
+            Text("게시물 \(snapshot.postCount.formatted())건")
+                .font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            if isPinned {
+                Button("최신으로", systemImage: "arrow.uturn.right") { pinnedDate = nil }
+                    .buttonStyle(.bordered).controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(
+            (isPinned ? Color.teal.opacity(0.10) : Color.secondary.opacity(0.08)),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+    }
+
+    /// 상세 탭은 그래프가 없으므로 날짜를 직접 입력해 조회한다.
+    private func detailDatePicker(_ snapshot: MarketSnapshot) -> some View {
+        let available = Set(snapshots.filter { $0.postCount > 0 }.map(\.dayKey))
+        return HStack(spacing: 10) {
+            Label("\(snapshot.dayKey) 기준", systemImage: pinnedDate == nil ? "clock.badge.checkmark" : "pin.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(pinnedDate == nil ? Color.secondary : Color.teal)
+            Spacer()
+            Text("날짜 조회").font(.caption).foregroundStyle(.secondary)
+            TextField("YYYY-MM-DD", text: $detailDateText)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 130)
+                .onSubmit { applyDetailDate(available) }
+            Button("조회") { applyDetailDate(available) }
+                .buttonStyle(.borderedProminent).controlSize(.small)
+            if pinnedDate != nil {
+                Button("최신으로") { pinnedDate = nil; detailDateText = "" }
+                    .buttonStyle(.bordered).controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(Color.secondary.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    private func applyDetailDate(_ available: Set<String>) {
+        let key = detailDateText.trimmingCharacters(in: .whitespaces)
+        guard available.contains(key),
+              let match = snapshots.first(where: { $0.dayKey == key })
+        else {
+            // 없는 날짜를 넣어도 조용히 최신일을 보여 주면 오해한다.
+            detailDateText = ""
+            pinnedDate = nil
+            return
+        }
+        pinnedDate = match.timestamp
+    }
+
     @ViewBuilder
     private func selectedTabContent(_ snapshot: MarketSnapshot) -> some View {
         switch selectedTab {
         case .indicator:
             VStack(alignment: .leading, spacing: 18) {
+                selectedDateBanner(snapshot)
                 overview(snapshot)
                 accuracySection
                 HStack(alignment: .top, spacing: 16) {
@@ -147,6 +281,7 @@ struct HumanDetailView: View {
             }
         case .detail:
             VStack(alignment: .leading, spacing: 18) {
+                detailDatePicker(snapshot)
                 keywordSection(snapshot)
                 sourceSection(snapshot)
             }
@@ -192,12 +327,8 @@ struct HumanDetailView: View {
     }
 
     private func sentimentSection(_ snapshot: MarketSnapshot) -> some View {
-        let slices = [
-            RatioSlice(name: "긍정", value: snapshot.positiveRatio ?? 0, color: .green),
-            RatioSlice(name: "중립", value: snapshot.neutralRatio ?? 0, color: .gray),
-            RatioSlice(name: "부정", value: snapshot.negativeRatio ?? 0, color: .red)
-        ]
-        return SectionCard("감정 비율") {
+        let slices = dayCache?.slices ?? []
+        return SectionCard("감정 비율", subtitle: "\(snapshot.dayKey) 기준") {
             if slices.map(\.value).reduce(0, +) > 0 {
                 Chart(slices) { slice in
                     SectorMark(angle: .value("비율", slice.value), innerRadius: .ratio(0.56), angularInset: 2)
@@ -218,17 +349,11 @@ struct HumanDetailView: View {
     }
 
     private func keywordSection(_ snapshot: MarketSnapshot) -> some View {
-        let metrics = snapshot.keywords
-            .filter { $0.count > 0 || ($0.previousCount ?? 0) > 0 || ($0.change ?? 0) != 0 }
-            .sorted {
-                let leftChange = abs($0.change ?? 0)
-                let rightChange = abs($1.change ?? 0)
-                return leftChange == rightChange ? $0.count > $1.count : leftChange > rightChange
-            }
-        let visible = Array(metrics.prefix(10))
+        // 필터·정렬은 HumanDayCache 에서 하루에 한 번만 한다.
+        let visible = Array((dayCache?.keywords ?? []).prefix(10))
         let maximum = max(1, visible.flatMap { [$0.count, $0.previousCount ?? 0] }.max() ?? 1)
 
-        return SectionCard("주요 표현 변화", subtitle: "변화 폭이 큰 표현부터 표시 · 전일 건수 → 현재 건수") {
+        return SectionCard("주요 표현 변화", subtitle: "\(snapshot.dayKey) 기준 · 변화 폭이 큰 표현부터 · 전일 건수 → 현재 건수") {
             if visible.isEmpty {
                 Text("비교할 주요 표현 집계가 없습니다.")
                     .foregroundStyle(.secondary)
@@ -275,8 +400,9 @@ struct HumanDetailView: View {
                         .padding(.vertical, 10)
                     }
 
-                    if metrics.count > visible.count {
-                        Text("변화 폭 상위 \(visible.count)개 표시 · 나머지 \(metrics.count - visible.count)개")
+                    let total = dayCache?.keywords.count ?? visible.count
+                    if total > visible.count {
+                        Text("변화 폭 상위 \(visible.count)개 표시 · 나머지 \(total - visible.count)개")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -288,19 +414,20 @@ struct HumanDetailView: View {
     }
 
     private func hourlySection(_ snapshot: MarketSnapshot) -> some View {
-        let counted = snapshot.hourly.reduce(0) { $0 + $1.count }
+        let hourly = dayCache?.hourly ?? []
+        let counted = dayCache?.hourlyCounted ?? 0
         // Posts whose source gave only a calendar date are deliberately absent
         // from the histogram; say so rather than let the totals look wrong.
         let untimed = max(0, (snapshot.postCount ?? counted) - counted)
-        let busiest = snapshot.hourly.max { $0.count < $1.count }
+        let busiest = dayCache?.hourlyBusiest
         return SectionCard(
             "시간대별 게시물 수",
             subtitle: "\(DateKey.make(snapshot.timestamp)) 하루치를 게시 시각(KST) 기준으로 집계"
         ) {
-            if snapshot.hourly.isEmpty || counted == 0 {
+            if hourly.isEmpty || counted == 0 {
                 Text("시간대 집계 없음").foregroundStyle(.secondary).frame(height: 220)
             } else {
-                Chart(snapshot.hourly) { metric in
+                Chart(hourly) { metric in
                     BarMark(x: .value("시", metric.hour), y: .value("게시물", metric.count)).foregroundStyle(.indigo.gradient)
                 }
                 .chartXAxis {
@@ -332,7 +459,7 @@ struct HumanDetailView: View {
     }
 
     private func sourceSection(_ snapshot: MarketSnapshot) -> some View {
-        let sources = snapshot.sources.sorted { $0.contribution > $1.contribution }
+        let sources = dayCache?.sources ?? []
         return SectionCard("출처별 점수와 기여도", subtitle: "군중 심리 점수와 전체 표본에서 차지하는 비중을 분리해 표시") {
             if snapshot.sources.isEmpty {
                 Text("출처 집계가 없습니다.")
@@ -418,14 +545,9 @@ struct HumanDetailView: View {
     }
 
     private var historySection: some View {
-        let ordered = snapshots.sorted { $0.timestamp < $1.timestamp }
-        let points = ordered.map { snapshot in
-            MarketOverlayPoint(date: snapshot.timestamp, sentiment: snapshot.humanScore,
-                               kospiOpen: snapshot.kospiOpen, kospiHigh: snapshot.kospiHigh,
-                               kospiLow: snapshot.kospiLow, kospiClose: snapshot.kospiClose)
-        }
-        return SectionCard("인간지표와 KOSPI", subtitle: "좌측: 인간지표 0~100 · 우측: 실제 KOSPI 가격 · 선과 OHLC를 각각 마우스 오버") {
-            DualAxisCandlestickChart(series: MarketOverlaySeries(points), sentimentName: "인간지표", sentimentColor: .teal)
+        SectionCard("인간지표와 KOSPI", subtitle: "좌측: 인간지표 0~100 · 우측: 실제 KOSPI 가격 · 날짜를 클릭하면 위 감정 비율과 시간대별 게시물이 그날 값으로 바뀝니다") {
+            DualAxisCandlestickChart(series: overlayCache, sentimentName: "인간지표",
+                                     sentimentColor: .teal, pinnedDate: $pinnedDate)
         }
     }
 }
