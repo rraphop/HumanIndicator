@@ -808,6 +808,36 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertEqual(items.first?.source, "테스트뉴스")
     }
 
+    func testMultiDayNewsProducesOneAggregatePerDay() {
+        let seoul = TimeZone(identifier: "Asia/Seoul")!
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = seoul
+        let day = calendar.date(from: DateComponents(year: 2026, month: 8, day: 7))!
+        func at(_ dayOffset: Int, _ hour: Int) -> Date {
+            calendar.date(byAdding: .hour, value: hour,
+                          to: calendar.date(byAdding: .day, value: dayOffset, to: day)!)!
+        }
+
+        // 사흘에 걸친 기사. 앱을 며칠 켜지 않았을 때 한 번에 들어오는 모양이다.
+        let posts = [
+            LocalPost(timestamp: at(-2, 10), source: "A", content: "폭락 공포"),
+            LocalPost(timestamp: at(-1, 11), source: "A", content: "반등 기대"),
+            LocalPost(timestamp: at(0, 14), source: "B", content: "급등 랠리"),
+        ]
+
+        let aggregates = SentimentAnalyzer.aggregate(posts)
+        let byDay = Dictionary(aggregates.map { (DateKey.make($0.timestamp), $0) },
+                               uniquingKeysWith: { _, latest in latest })
+
+        XCTAssertEqual(aggregates.count, 3, "하루씩 따로 집계되어야 그 사이가 비지 않습니다.")
+        XCTAssertEqual(Set(byDay.keys), ["2026-08-05", "2026-08-06", "2026-08-07"])
+        // 각 집계는 자기 날짜를 들고 있어야 한다. 예전에는 가장 이른 날의
+        // 집계를 오늘 값으로 저장해 날짜가 어긋났다.
+        for (key, record) in byDay {
+            XCTAssertEqual(DateKey.make(record.timestamp), key)
+        }
+    }
+
     func testGoogleNewsRSSKeepsEachItemPublicationTime() {
         let xml = """
         <?xml version="1.0" encoding="UTF-8"?>

@@ -105,7 +105,14 @@ struct PublicWebCollector {
                 hasTimeOfDay: $0.publishedAt != nil
             )
         }
-        let human = SentimentAnalyzer.aggregate(newsPosts).first
+        // 하루씩 집계한 결과를 각자의 날짜에 맞춰 쓴다. 예전에는 `.first`,
+        // 즉 가장 이른 날의 집계를 오늘 값으로 저장해서, 며칠 전 기사로 만든
+        // 점수가 오늘 점수로 기록되고 나머지 날짜는 통째로 버려졌다.
+        let humanByDay = Dictionary(
+            SentimentAnalyzer.aggregate(newsPosts).map { (DateKey.make($0.timestamp), $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let human = humanByDay[DateKey.make(current.timestamp)]
         let marketConfidence = IndicatorEngine.clamped(40 + Double(components.count) / 6 * 45)
         let confidence = human?.confidence.map {
             IndicatorEngine.clamped(marketConfidence * 0.65 + $0 * 0.35)
@@ -167,6 +174,30 @@ struct PublicWebCollector {
             fearGreedStatus: nil
         ))
 
+        // 오늘이 아닌 날의 집계도 각자 날짜로 남긴다. 이것이 있어야 며칠 동안
+        // 앱을 켜지 않아도 그 사이가 비지 않는다.
+        let today = DateKey.make(current.timestamp)
+        for (dayKey, aggregate) in humanByDay where dayKey != today {
+            records.append(ImportedRecord(
+                timestamp: aggregate.timestamp,
+                humanRawScore: aggregate.humanRawScore,
+                humanScore: aggregate.humanScore,
+                confidence: aggregate.confidence,
+                fearGreedScore: nil,
+                kospiOpen: nil, kospiHigh: nil, kospiLow: nil, kospiClose: nil,
+                postCount: aggregate.postCount,
+                positiveRatio: aggregate.positiveRatio,
+                neutralRatio: aggregate.neutralRatio,
+                negativeRatio: aggregate.negativeRatio,
+                dataSource: sourceNames,
+                keywords: aggregate.keywords,
+                sources: aggregate.sources,
+                hourly: aggregate.hourly,
+                components: nil,
+                fearGreedStatus: nil
+            ))
+        }
+
         return PublicWebAggregation(records: records, articleCount: uniqueNews.count, componentCount: components.count)
     }
 
@@ -219,7 +250,10 @@ struct PublicWebCollector {
     private static func marketNewsURL() -> URL {
         var components = URLComponents(string: "https://news.google.com/rss/search")!
         components.queryItems = [
-            URLQueryItem(name: "q", value: "(코스피 OR 코스닥 OR 증시 OR 주식시장) when:3d"),
+            // 7일. 앱을 며칠 켜지 않아도 그 사이 날짜가 메워지도록 3일에서 넓혔다.
+            // RSS는 과거 아카이브가 아니라 최근 피드라서, 이보다 크게 늘려도
+            // 건수 상한에 걸려 특정 과거 날짜를 되살리지는 못한다.
+            URLQueryItem(name: "q", value: "(코스피 OR 코스닥 OR 증시 OR 주식시장) when:7d"),
             URLQueryItem(name: "hl", value: "ko"),
             URLQueryItem(name: "gl", value: "KR"),
             URLQueryItem(name: "ceid", value: "KR:ko")
