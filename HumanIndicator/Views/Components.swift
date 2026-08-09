@@ -341,6 +341,12 @@ struct DualAxisCandlestickChart: View {
     /// Clicking a session pins it so the detail panels below can follow this
     /// chart just as they follow the history chart.
     var pinnedDate: Binding<Date?>?
+    private let candleSummary: (hasAny: Bool, missing: Int)
+    /// Drawable series, built once. Past sessions are settled, so nothing here
+    /// changes as the user hovers or scrolls -- only the slice does.
+    private let sentimentSeries: [DatedChartValue]
+    private let candleSeries: [KospiCandlePoint]
+    private let lastSentimentDate: Date?
 
     private static let day: TimeInterval = 86_400
     private static let defaultVisibleDuration = day * 120
@@ -357,12 +363,31 @@ struct DualAxisCandlestickChart: View {
     init(points: [MarketOverlayPoint], sentimentName: String, sentimentColor: Color,
          height: CGFloat = 310, pinnedDate: Binding<Date?>? = nil) {
         self.pinnedDate = pinnedDate
-        self.points = points.sorted { $0.date < $1.date }
+        // Callers already hand these over in date order. Re-sorting a decade of
+        // sessions on every re-render cost far more than checking first.
+        let ordered = zip(points, points.dropFirst()).allSatisfy { $0.date <= $1.date }
+            ? points
+            : points.sorted { $0.date < $1.date }
+        self.points = ordered
+        self.candleSummary = (
+            hasAny: ordered.contains(where: \.hasCandle),
+            missing: ordered.reduce(into: 0) { total, point in
+                if !point.hasCandle && point.kospiClose != nil { total += 1 }
+            }
+        )
+        self.sentimentSeries = ordered.compactMap { point in
+            point.sentiment.map { DatedChartValue(date: point.date, value: $0) }
+        }
+        self.candleSeries = ordered.compactMap { point in
+            guard let open = point.kospiOpen, let high = point.kospiHigh,
+                  let low = point.kospiLow, let close = point.kospiClose else { return nil }
+            return KospiCandlePoint(date: point.date, open: open, high: high, low: low, close: close)
+        }
+        self.lastSentimentDate = ordered.last { $0.sentiment != nil }?.date
         self.sentimentName = sentimentName
         self.sentimentColor = sentimentColor
         self.height = height
 
-        let ordered = points.sorted { $0.date < $1.date }
         let first = ordered.first?.date ?? .now
         let last = ordered.last?.date ?? first.addingTimeInterval(Self.day)
         let latestStart = last.addingTimeInterval(-Self.defaultVisibleDuration)
@@ -413,19 +438,45 @@ struct DualAxisCandlestickChart: View {
         min(endDate, visibleStartDate.addingTimeInterval(visibleDuration))
     }
 
-    private var visibleDatedPoints: [MarketOverlayPoint] {
-        datedPoints.filter { $0.date >= visibleStartDate && $0.date <= visibleEndDate }
+    /// First index whose date is at or after `bound`, by binary search.
+    ///
+    /// `points` is kept sorted, so a window can be sliced in O(log n). Filtering
+    /// instead walked the whole series, and these windows are read several times
+    /// per hover event -- with a decade of sessions loaded that was tens of
+    /// thousands of comparisons per mouse move.
+    private func firstIndex(atOrAfter bound: Date) -> Int {
+        var low = 0
+        var high = points.count
+        while low < high {
+            let middle = (low + high) / 2
+            if points[middle].date < bound { low = middle + 1 } else { high = middle }
+        }
+        return low
     }
 
-    private var renderedDatedPoints: [MarketOverlayPoint] {
+    private func window(from lower: Date, through upper: Date) -> ArraySlice<MarketOverlayPoint> {
+        guard !points.isEmpty, lower <= upper else { return [] }
+        let start = firstIndex(atOrAfter: lower)
+        let end = firstIndex(atOrAfter: upper.addingTimeInterval(1))
+        guard start < end else { return [] }
+        return points[start..<end]
+    }
+
+    private var visibleDatedPoints: ArraySlice<MarketOverlayPoint> {
+        window(from: visibleStartDate, through: visibleEndDate)
+    }
+
+    private var renderedDatedPoints: ArraySlice<MarketOverlayPoint> {
         let buffer = visibleDuration * 0.5
-        let lowerBound = visibleStartDate.addingTimeInterval(-buffer)
-        let upperBound = visibleEndDate.addingTimeInterval(buffer)
-        return datedPoints.filter { $0.date >= lowerBound && $0.date <= upperBound }
+        return window(
+            from: visibleStartDate.addingTimeInterval(-buffer),
+            through: visibleEndDate.addingTimeInterval(buffer)
+        )
     }
 
     private var calculatedKospiDomain: ClosedRange<Double> {
-        let domainPoints = visibleDatedPoints.isEmpty ? datedPoints : visibleDatedPoints
+        let visible = visibleDatedPoints
+        let domainPoints = visible.isEmpty ? points[...] : visible
         let values = domainPoints.flatMap { point in
             [point.kospiOpen, point.kospiHigh, point.kospiLow, point.kospiClose].compactMap { $0 }
         }
@@ -447,22 +498,50 @@ struct DualAxisCandlestickChart: View {
         max(2, min(9, 520 / CGFloat(max(visibleDatedPoints.count, 1)) * 0.62))
     }
 
-    private var hasCandles: Bool { datedPoints.contains(where: \.hasCandle) }
-    private var missingOHLCCount: Int { datedPoints.filter { !$0.hasCandle && $0.kospiClose != nil }.count }
-    private var latestSentimentDate: Date? {
-        datedPoints.last { $0.sentiment != nil }?.date
+    // Neither depends on the scroll position, so they are settled once in init
+    // rather than rescanning the whole series on every hover.
+    private var hasCandles: Bool { candleSummary.hasAny }
+    private var missingOHLCCount: Int { candleSummary.missing }
+    private var latestSentimentDate: Date? { lastSentimentDate }
+
+    // Settled sessions never change, so the drawable series are built once and
+    // only sliced afterwards. Rebuilding them per hover was the actual cost:
+    // the mapping ran over the window on every mouse move, for both series.
+    private var renderedSentimentValues: ArraySlice<DatedChartValue> {
+        let buffer = visibleDuration * 0.5
+        return Self.slice(
+            sentimentSeries, key: \.date,
+            from: visibleStartDate.addingTimeInterval(-buffer),
+            through: visibleEndDate.addingTimeInterval(buffer)
+        )
     }
-    private var renderedSentimentValues: [DatedChartValue] {
-        renderedDatedPoints.compactMap { point in
-            point.sentiment.map { DatedChartValue(date: point.date, value: $0) }
-        }
+
+    private var renderedCandleValues: ArraySlice<KospiCandlePoint> {
+        let buffer = visibleDuration * 0.5
+        return Self.slice(
+            candleSeries, key: \.date,
+            from: visibleStartDate.addingTimeInterval(-buffer),
+            through: visibleEndDate.addingTimeInterval(buffer)
+        )
     }
-    private var renderedCandleValues: [KospiCandlePoint] {
-        renderedDatedPoints.compactMap { point in
-            guard let open = point.kospiOpen, let high = point.kospiHigh,
-                  let low = point.kospiLow, let close = point.kospiClose else { return nil }
-            return KospiCandlePoint(date: point.date, open: open, high: high, low: low, close: close)
+
+    /// Generic date-window slice over any series kept in ascending date order.
+    private static func slice<T>(
+        _ series: [T], key: KeyPath<T, Date>, from lower: Date, through upper: Date
+    ) -> ArraySlice<T> {
+        guard !series.isEmpty, lower <= upper else { return [] }
+        func firstIndex(atOrAfter bound: Date) -> Int {
+            var low = 0
+            var high = series.count
+            while low < high {
+                let middle = (low + high) / 2
+                if series[middle][keyPath: key] < bound { low = middle + 1 } else { high = middle }
+            }
+            return low
         }
+        let start = firstIndex(atOrAfter: lower)
+        let end = firstIndex(atOrAfter: upper.addingTimeInterval(1))
+        return start < end ? series[start..<end] : []
     }
     var body: some View {
         VStack(spacing: 10) {
