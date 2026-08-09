@@ -221,7 +221,19 @@ fi
 # registered with Launch Services. Unregister it before detaching so the
 # vanished mount doesn't linger as a phantom Spotlight search result.
 "$LSREGISTER" -u "$MOUNT_DIR/$INSTALL_APP_NAME" >/dev/null 2>&1 || true
-/usr/bin/hdiutil detach "$ATTACHED_DEVICE" >/dev/null
+# Finder can still hold the volume for a moment after laying the window out,
+# which fails the unmount with "resource busy" and discards a finished build.
+# Give it a few tries before resorting to a forced detach.
+for attempt in 1 2 3 4 5; do
+  if /usr/bin/hdiutil detach "$ATTACHED_DEVICE" >/dev/null 2>&1; then
+    break
+  fi
+  if (( attempt == 5 )); then
+    /usr/bin/hdiutil detach "$ATTACHED_DEVICE" -force >/dev/null
+  else
+    /bin/sleep 2
+  fi
+done
 ATTACHED_DEVICE=""
 /usr/bin/hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 \
   -o "$TEMP_DMG" >/dev/null
