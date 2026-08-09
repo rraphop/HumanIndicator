@@ -4,7 +4,10 @@ set -euo pipefail
 PROJECT_ROOT="${0:A:h:h}"
 DIST_DIR="$PROJECT_ROOT/dist"
 BUILD_STAMP="$(/bin/date '+%Y%m%d-%H%M%S')"
-DMG_NAME="시장체온-1.0-arm64-$BUILD_STAMP.dmg"
+# 버전은 Packaging/Info.plist 한 곳에서만 정의한다. 예전에는 여기에도 따로
+# 적어 두어 둘이 어긋날 수 있었다.
+APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${0:A:h:h}/Packaging/Info.plist")"
+DMG_NAME="시장체온-$APP_VERSION-arm64-$BUILD_STAMP.dmg"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 VOLUME_NAME="시장체온 설치"
 # Keep build products below a .noindex ancestor so Spotlight/Launch Services
