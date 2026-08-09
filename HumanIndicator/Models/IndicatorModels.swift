@@ -255,7 +255,7 @@ enum BrokerageProvider: String, CaseIterable, Identifiable, Codable {
 
     var credentialPrompt: String {
         switch self {
-        case .toss: "클라이언트 ID와 시크릿을 id:secret 형식으로 입력"
+        case .toss: "토스증권 Open API에서 발급받은 클라이언트 ID"
         default: "\(displayName) API가 공개되면 입력할 수 있습니다"
         }
     }

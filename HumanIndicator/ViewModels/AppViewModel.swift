@@ -349,13 +349,23 @@ final class AppViewModel: ObservableObject {
     @discardableResult
     /// 증권사 자격증명은 각 사별 Keychain 계정에 따로 담는다. 증권사를 바꿔도
     /// 이전 증권사의 자격증명이 남아 있어 다시 입력할 필요가 없다.
-    func saveBrokerageCredential(_ credential: String, for provider: BrokerageProvider) -> Bool {
+    func saveBrokerageCredential(
+        clientID: String, clientSecret: String, for provider: BrokerageProvider
+    ) -> Bool {
         guard provider.isAvailable else {
             statusIsError = true
             statusMessage = "\(provider.displayName)는 아직 연동되지 않았습니다."
             return false
         }
-        let trimmed = credential.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 한쪽만 채우면 저장은 되고 수집은 조용히 건너뛰는 상태가 된다. 그런 저장은 거부한다.
+        guard id.isEmpty == secret.isEmpty else {
+            statusIsError = true
+            statusMessage = "클라이언트 ID와 시크릿을 모두 입력하거나 둘 다 비워 두세요."
+            return false
+        }
+        let trimmed = id.isEmpty ? "" : "\(id):\(secret)"
         do {
             if trimmed.isEmpty {
                 KeychainStore.delete(account: provider.keychainAccount)

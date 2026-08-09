@@ -9,14 +9,15 @@ private final class DataManagementState: ObservableObject {
     @Published var showingImporter = false
     @Published var showingKeychainResetConfirmation = false
     @Published var showingKRXKeyResetConfirmation = false
-    @Published var brokerageCredential = ""
+    @Published var brokerageClientID = ""
+    @Published var brokerageClientSecret = ""
     @Published var hasStoredBrokerageCredential = false
 }
 
 private struct BrokerageSection: View {
     @Binding var providerID: String
     @ObservedObject var state: DataManagementState
-    let onSave: (BrokerageProvider, String) -> Bool
+    let onSave: (BrokerageProvider, String, String) -> Bool
 
     private var provider: BrokerageProvider {
         BrokerageProvider(rawValue: providerID) ?? .toss
@@ -39,8 +40,14 @@ private struct BrokerageSection: View {
                     .frame(maxWidth: 280, alignment: .leading)
                 }
                 GridRow {
-                    Text("자격증명").gridColumnAlignment(.trailing)
-                    SecureField(provider.credentialPrompt, text: $state.brokerageCredential)
+                    Text("클라이언트 ID").gridColumnAlignment(.trailing)
+                    TextField(provider.credentialPrompt, text: $state.brokerageClientID)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(!provider.isAvailable)
+                }
+                GridRow {
+                    Text("시크릿").gridColumnAlignment(.trailing)
+                    SecureField("발급받은 시크릿", text: $state.brokerageClientSecret)
                         .textFieldStyle(.roundedBorder)
                         .disabled(!provider.isAvailable)
                 }
@@ -48,9 +55,9 @@ private struct BrokerageSection: View {
 
             HStack {
                 Button("자격증명 저장", systemImage: "key.fill") {
-                    if onSave(provider, state.brokerageCredential) {
-                        state.hasStoredBrokerageCredential = !state.brokerageCredential
-                            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if onSave(provider, state.brokerageClientID, state.brokerageClientSecret) {
+                        state.hasStoredBrokerageCredential =
+                            !state.brokerageClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -165,8 +172,8 @@ struct DataManagementView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
 
-                BrokerageSection(providerID: $brokerageProviderID, state: state) { provider, credential in
-                    viewModel.saveBrokerageCredential(credential, for: provider)
+                BrokerageSection(providerID: $brokerageProviderID, state: state) { provider, id, secret in
+                    viewModel.saveBrokerageCredential(clientID: id, clientSecret: secret, for: provider)
                 }
 
                 SectionCard("KRX Open API", subtitle: "공식 AUTH_KEY · macOS Keychain 보관") {
@@ -389,7 +396,10 @@ struct DataManagementView: View {
     private func loadBrokerageCredential() {
         let provider = BrokerageProvider(rawValue: brokerageProviderID) ?? .toss
         let stored = KeychainStore.read(account: provider.keychainAccount) ?? ""
-        state.brokerageCredential = stored
+        // 시크릿에 콜론이 있어도 첫 콜론까지만 ID로 본다.
+        let parts = stored.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        state.brokerageClientID = parts.count == 2 ? String(parts[0]) : stored
+        state.brokerageClientSecret = parts.count == 2 ? String(parts[1]) : ""
         state.hasStoredBrokerageCredential = !stored.isEmpty
     }
 
