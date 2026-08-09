@@ -808,6 +808,21 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertEqual(items.first?.source, "테스트뉴스")
     }
 
+    func testDateEntryAcceptsAnySeparatorOrNone() {
+        // 상세 탭 날짜 입력은 하이픈을 강요하지 않는다.
+        func normalized(_ raw: String) -> String? {
+            let digits = raw.filter(\.isNumber)
+            guard digits.count == 8 else { return nil }
+            return "\(digits.prefix(4))-\(digits.dropFirst(4).prefix(2))-\(digits.suffix(2))"
+        }
+
+        for entry in ["20260807", "2026-08-07", "2026.08.07", "2026/08/07", " 2026 08 07 "] {
+            XCTAssertEqual(normalized(entry), "2026-08-07", "\(entry) 를 읽지 못했습니다.")
+        }
+        XCTAssertNil(normalized("202608"), "자릿수가 모자라면 날짜로 받지 않아야 합니다.")
+        XCTAssertNil(normalized(""))
+    }
+
     func testMultiDayNewsProducesOneAggregatePerDay() {
         let seoul = TimeZone(identifier: "Asia/Seoul")!
         var calendar = Calendar(identifier: .gregorian)

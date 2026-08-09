@@ -66,8 +66,11 @@ struct HumanDetailView: View {
     @State private var hoveredTab: HumanDetailTab?
     /// 그래프에서 고른 날짜. 비어 있으면 최신일을 본다.
     @State private var pinnedDate: Date?
-    /// 상세 탭에서 직접 입력한 날짜 (yyyy-MM-dd)
+    /// 상세 탭에서 직접 입력한 날짜. 하이픈 유무는 가리지 않는다.
     @State private var detailDateText = ""
+    @State private var detailDateError: String?
+    @State private var showingCalendar = false
+    @State private var calendarDate = Date.now
     /// 하루치 파생값은 확정되면 바뀌지 않는다. 스냅샷의 BLOB을 매번 다시
     /// 해석하지 않도록 고른 날짜에 대해 한 번만 풀어 둔다.
     @State private var dayCache: HumanDayCache?
@@ -229,22 +232,74 @@ struct HumanDetailView: View {
 
     /// 상세 탭은 그래프가 없으므로 날짜를 직접 입력해 조회한다.
     private func detailDatePicker(_ snapshot: MarketSnapshot) -> some View {
-        let available = Set(snapshots.filter { $0.postCount > 0 }.map(\.dayKey))
+        let dated = snapshots.filter { $0.postCount > 0 }
+        let available = Set(dated.map(\.dayKey))
+        let earliest = dated.map(\.timestamp).min()
+        let newest = dated.map(\.timestamp).max()
         return HStack(spacing: 10) {
             Label("\(snapshot.dayKey) 기준", systemImage: pinnedDate == nil ? "clock.badge.checkmark" : "pin.fill")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(pinnedDate == nil ? Color.secondary : Color.teal)
+            if let earliest, let newest {
+                Text("자료 \(DateKey.make(earliest)) ~ \(DateKey.make(newest))")
+                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+            }
             Spacer()
             Text("날짜 조회").font(.caption).foregroundStyle(.secondary)
-            TextField("YYYY-MM-DD", text: $detailDateText)
+            // 하이픈을 넣든 말든, 점·슬래시로 구분하든 같은 날짜로 읽는다.
+            TextField("20260807", text: $detailDateText)
                 .textFieldStyle(.roundedBorder)
-                .frame(width: 130)
+                .frame(width: 120)
                 .onSubmit { applyDetailDate(available) }
+
+            Button {
+                calendarDate = snapshot.timestamp
+                showingCalendar = true
+            } label: {
+                Image(systemName: "calendar")
+            }
+            .buttonStyle(.bordered).controlSize(.small)
+            .help("달력에서 고르기")
+            .popover(isPresented: $showingCalendar, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 10) {
+                    DatePicker("날짜", selection: $calendarDate,
+                               in: (earliest ?? .distantPast)...(newest ?? .distantFuture),
+                               displayedComponents: .date)
+                        .datePickerStyle(.graphical)
+                        .labelsHidden()
+                    Text("게시물 자료가 있는 날짜만 조회됩니다.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        Button("취소") { showingCalendar = false }
+                        Button("조회") {
+                            detailDateText = DateKey.make(calendarDate)
+                            applyDetailDate(available)
+                            showingCalendar = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding(14)
+                .frame(width: 320)
+            }
+
             Button("조회") { applyDetailDate(available) }
                 .buttonStyle(.borderedProminent).controlSize(.small)
-            if pinnedDate != nil {
-                Button("최신으로") { pinnedDate = nil; detailDateText = "" }
-                    .buttonStyle(.bordered).controlSize(.small)
+            // 항상 보이게 두어 최신으로 돌아가는 길을 찾게 한다.
+            Button("최신으로") {
+                pinnedDate = nil
+                detailDateText = ""
+                detailDateError = nil
+            }
+            .buttonStyle(.bordered).controlSize(.small)
+            .disabled(pinnedDate == nil)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if let detailDateError {
+                Text(detailDateError)
+                    .font(.caption2).foregroundStyle(.orange)
+                    .offset(y: 16)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
@@ -252,16 +307,30 @@ struct HumanDetailView: View {
                     in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
+    /// `20260807`, `2026-08-07`, `2026.08.07`, `2026/08/07` 을 모두 같은 날로 읽는다.
+    private func normalizedDayKey(_ raw: String) -> String? {
+        let digits = raw.filter(\.isNumber)
+        guard digits.count == 8 else { return nil }
+        let year = digits.prefix(4)
+        let month = digits.dropFirst(4).prefix(2)
+        let day = digits.suffix(2)
+        return "\(year)-\(month)-\(day)"
+    }
+
     private func applyDetailDate(_ available: Set<String>) {
-        let key = detailDateText.trimmingCharacters(in: .whitespaces)
+        guard let key = normalizedDayKey(detailDateText) else {
+            detailDateError = "8자리 날짜로 입력하세요. 예: 20260807"
+            return
+        }
         guard available.contains(key),
               let match = snapshots.first(where: { $0.dayKey == key })
         else {
-            // 없는 날짜를 넣어도 조용히 최신일을 보여 주면 오해한다.
-            detailDateText = ""
-            pinnedDate = nil
+            // 없는 날짜를 넣었을 때 조용히 최신일을 보여 주면 오해한다.
+            detailDateError = "\(key)에는 게시물 자료가 없습니다."
             return
         }
+        detailDateError = nil
+        detailDateText = key
         pinnedDate = match.timestamp
     }
 
@@ -418,7 +487,7 @@ struct HumanDetailView: View {
         let counted = dayCache?.hourlyCounted ?? 0
         // Posts whose source gave only a calendar date are deliberately absent
         // from the histogram; say so rather than let the totals look wrong.
-        let untimed = max(0, (snapshot.postCount ?? counted) - counted)
+        let untimed = max(0, snapshot.postCount - counted)
         let busiest = dayCache?.hourlyBusiest
         return SectionCard(
             "시간대별 게시물 수",
