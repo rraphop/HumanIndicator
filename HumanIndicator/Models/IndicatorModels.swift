@@ -209,6 +209,58 @@ enum FearGreedCalculationStatus: String, Codable {
     }
 }
 
+/// 당일 원자료를 보조로 받아올 증권사.
+///
+/// KRX가 아직 공개하지 않은 당일 값을 메워 잠정치를 만드는 용도이며, KRX를
+/// 대체하지 않는다. 지금 실제로 연동되는 곳은 토스증권뿐이고 나머지는 목록에만
+/// 두어, 각 사의 API가 열리면 이 자리에 붙이면 되도록 했다.
+enum BrokerageProvider: String, CaseIterable, Identifiable, Codable {
+    case toss
+    case namuh
+    case koreaInvestment
+    case kiwoom
+    case miraeAsset
+    case samsung
+    case kb
+    case shinhan
+    case daishin
+    case ls
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .toss: "토스증권"
+        case .namuh: "나무증권"
+        case .koreaInvestment: "한국투자증권"
+        case .kiwoom: "키움증권"
+        case .miraeAsset: "미래에셋증권"
+        case .samsung: "삼성증권"
+        case .kb: "KB증권"
+        case .shinhan: "신한투자증권"
+        case .daishin: "대신증권"
+        case .ls: "LS증권"
+        }
+    }
+
+    /// 실제 수집기가 붙어 있는지. 목록에만 있는 곳은 선택해도 동작하지 않는다.
+    var isAvailable: Bool { self == .toss }
+
+    var menuTitle: String {
+        isAvailable ? displayName : "\(displayName) (추가예정)"
+    }
+
+    /// 각 사의 자격증명은 Keychain에 별도 계정으로 보관한다.
+    var keychainAccount: String { "brokerage-\(rawValue)-credential" }
+
+    var credentialPrompt: String {
+        switch self {
+        case .toss: "토스증권 Open API의 클라이언트 ID와 시크릿"
+        default: "\(displayName) API가 공개되면 입력할 수 있습니다"
+        }
+    }
+}
+
 /// v2.1 잠정치 기준의 세 단계. 산식은 같고 당일 원자료의 확정 수준만 다르다.
 enum FearGreedStage: String, CaseIterable, Identifiable {
     case intraday

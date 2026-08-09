@@ -9,6 +9,69 @@ private final class DataManagementState: ObservableObject {
     @Published var showingImporter = false
     @Published var showingKeychainResetConfirmation = false
     @Published var showingKRXKeyResetConfirmation = false
+    @Published var brokerageCredential = ""
+    @Published var hasStoredBrokerageCredential = false
+}
+
+private struct BrokerageSection: View {
+    @Binding var providerID: String
+    @ObservedObject var state: DataManagementState
+    let onSave: (BrokerageProvider, String) -> Bool
+
+    private var provider: BrokerageProvider {
+        BrokerageProvider(rawValue: providerID) ?? .toss
+    }
+
+    var body: some View {
+        SectionCard(
+            "증권사 보조 자료원",
+            subtitle: "KRX가 아직 공개하지 않은 당일 값을 메워 잠정치를 만듭니다 · 확정치는 KRX 원자료로만 만듭니다"
+        ) {
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
+                GridRow {
+                    Text("증권사").gridColumnAlignment(.trailing)
+                    Picker("증권사", selection: $providerID) {
+                        ForEach(BrokerageProvider.allCases) { candidate in
+                            Text(candidate.menuTitle).tag(candidate.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 280, alignment: .leading)
+                }
+                GridRow {
+                    Text("자격증명").gridColumnAlignment(.trailing)
+                    SecureField(provider.credentialPrompt, text: $state.brokerageCredential)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(!provider.isAvailable)
+                }
+            }
+
+            HStack {
+                Button("자격증명 저장", systemImage: "key.fill") {
+                    if onSave(provider, state.brokerageCredential) {
+                        state.hasStoredBrokerageCredential = !state.brokerageCredential
+                            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!provider.isAvailable)
+                Spacer()
+                if state.hasStoredBrokerageCredential && provider.isAvailable {
+                    Label("저장됨", systemImage: "checkmark.shield.fill")
+                        .font(.caption).foregroundStyle(.green)
+                }
+            }
+
+            if provider.isAvailable {
+                Text("자격증명은 macOS Keychain에만 보관되며, 계산할 때 자식 프로세스 환경으로만 전달됩니다. 증권사 자료로는 S1·S2·S3만 채울 수 있고 S4 옵션과 S5 VKOSPI는 제공되지 않아 전 거래일 점수를 승계합니다. 따라서 완성도는 71.4%(LOW)가 되며, 확정치는 KRX 원자료가 공개된 뒤 다시 계산됩니다.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Label("\(provider.displayName)는 아직 연동되지 않았습니다. API가 공개되면 이 자리에서 선택해 사용할 수 있습니다.",
+                      systemImage: "clock.badge.questionmark")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
 }
 
 struct DataManagementView: View {
@@ -20,6 +83,7 @@ struct DataManagementView: View {
     @AppStorage("fgiUseRawAPI") private var useRawAPI = false
     @AppStorage("fgiRawAPIEndpoint") private var rawAPIEndpoint = ""
     @AppStorage("fgiEnablePlaywright") private var enablePlaywright = false
+    @AppStorage("fgiBrokerageProvider") private var brokerageProviderID = BrokerageProvider.toss.rawValue
     @AppStorage("fgiForceRecalculation") private var forceRecalculation = false
     @StateObject private var state = DataManagementState()
 
@@ -99,6 +163,10 @@ struct DataManagementView: View {
                     }
                     Text("당일 18:05 이전에는 최근 완료 거래일을 선택합니다. 원자료가 하나라도 부족하면 final과 그래프를 만들지 않으며 기존 final은 보호합니다.")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+
+                BrokerageSection(providerID: $brokerageProviderID, state: state) { provider, credential in
+                    viewModel.saveBrokerageCredential(credential, for: provider)
                 }
 
                 SectionCard("KRX Open API", subtitle: "공식 AUTH_KEY · macOS Keychain 보관") {
@@ -310,7 +378,19 @@ struct DataManagementView: View {
             let storedKRXKey = KeychainStore.read(account: KeychainStore.krxOpenAPIAuthKeyAccount) ?? ""
             state.krxOpenAPIAuthKey = storedKRXKey
             state.hasStoredKRXOpenAPIAuthKey = !storedKRXKey.isEmpty
+            loadBrokerageCredential()
         }
+        .onChange(of: brokerageProviderID) { _, _ in
+            // 증권사마다 자격증명이 따로 저장되므로 선택이 바뀌면 다시 읽는다.
+            loadBrokerageCredential()
+        }
+    }
+
+    private func loadBrokerageCredential() {
+        let provider = BrokerageProvider(rawValue: brokerageProviderID) ?? .toss
+        let stored = KeychainStore.read(account: provider.keychainAccount) ?? ""
+        state.brokerageCredential = stored
+        state.hasStoredBrokerageCredential = !stored.isEmpty
     }
 
     @ViewBuilder

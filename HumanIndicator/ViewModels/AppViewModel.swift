@@ -347,6 +347,33 @@ final class AppViewModel: ObservableObject {
     }
 
     @discardableResult
+    /// 증권사 자격증명은 각 사별 Keychain 계정에 따로 담는다. 증권사를 바꿔도
+    /// 이전 증권사의 자격증명이 남아 있어 다시 입력할 필요가 없다.
+    func saveBrokerageCredential(_ credential: String, for provider: BrokerageProvider) -> Bool {
+        guard provider.isAvailable else {
+            statusIsError = true
+            statusMessage = "\(provider.displayName)는 아직 연동되지 않았습니다."
+            return false
+        }
+        let trimmed = credential.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            if trimmed.isEmpty {
+                KeychainStore.delete(account: provider.keychainAccount)
+            } else {
+                try KeychainStore.save(token: trimmed, account: provider.keychainAccount)
+            }
+            statusIsError = false
+            statusMessage = trimmed.isEmpty
+                ? "\(provider.displayName) 자격증명을 삭제했습니다."
+                : "\(provider.displayName) 자격증명을 저장했습니다."
+            return true
+        } catch {
+            statusIsError = true
+            statusMessage = "자격증명을 저장하지 못했습니다: \(error.localizedDescription)"
+            return false
+        }
+    }
+
     func saveKRXOpenAPIAuthKey(_ authKey: String) -> Bool {
         let trimmed = authKey.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
