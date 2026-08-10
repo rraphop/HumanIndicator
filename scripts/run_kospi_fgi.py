@@ -29,6 +29,7 @@ from collectors.krx_derivatives_collector import KRXDerivativesCollector
 from collectors.krx_index_collector import KRXIndexCollector
 from collectors.krx_stock_collector import KRXStockCollector
 from collectors.krx_vkopsi_collector import KRXVKOSPICollector
+from collectors.kospi_universe import KOSPIUniverseCache
 from collectors.playwright_fallback import KRXPlaywrightDownloadFallback
 from collectors.remote_raw_collector import RemoteRawCollector
 from collectors.toss_client import TossOpenAPIClient
@@ -294,7 +295,13 @@ def main() -> int:
             os.environ.get("TOSS_CLIENT_SECRET", ""),
         )
         if toss.is_configured:
-            collectors["toss_brokerage"] = TossBrokerageCollector(toss, intraday=args.intraday)
+            # 모집단과 52주 기준선은 이미 받아 둔 KRX 일별 응답에서 만든다.
+            # 증권사에는 오늘 값만 묻는다.
+            collectors["toss_brokerage"] = TossBrokerageCollector(
+                toss,
+                intraday=args.intraday,
+                universe=KOSPIUniverseCache(args.data_dir / "krx-open-api-cache"),
+            )
     app_db = discover_app_database(args.app_db)
     chart_refresher = ChartRefresher(writer, app_database_path=app_db)
     pipeline = DailyFGIPipeline(

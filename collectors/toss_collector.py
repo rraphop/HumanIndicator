@@ -5,35 +5,47 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
 
 from .base import CollectionBatch, CollectorError, CollectorRecord, now_kst
+from .kospi_universe import KOSPIUniverseCache, SessionReference
 from .toss_client import TossOpenAPIClient, parse_iso_date
 
 
 class TossBrokerageCollector:
     """Same-day values for the components a brokerage can actually supply.
 
-    Only S1 (index), S2 (52-week highs and lows) and S3 (advancing and declining
-    issues) are reachable. Option turnover, VKOSPI and the treasury total-return
-    index have no endpoint here, so those fields are simply not produced and the
-    v2.1 missing-data policy carries them from the previous session.
+    S1 (index), S2 (52-week highs and lows), S3 (advancing and declining issues)
+    and the three-year treasury yield inside S7 are reachable. Option turnover,
+    VKOSPI, the treasury total-return index and the corporate yields have no
+    endpoint here, so those fields are simply not produced and the v2.1
+    missing-data policy carries them from the previous session.
 
     Everything is emitted as `provisional_close` (or `provisional_intraday`),
     never `final`: KRX confirms these figures a session later and its values must
     be able to replace these without being blocked by the final-protection rule.
+
+    The universe is not asked of the brokerage. Its stock endpoint answers about
+    symbols you name -- there is no way to enumerate the market -- and pulling a
+    year of closes per issue would be eight hundred requests before the first
+    number. Both the roster and the 52-week reference levels come from the KRX
+    daily responses already on disk, which leaves only today's prices to fetch:
+    a few hundred symbols at a time, a handful of calls.
     """
 
     source_name = "토스증권"
-    #: 52 weeks of sessions, per v2.1 section 6.
-    history_sessions = 252
+    #: 오늘 값을 받지 못한 종목이 이보다 많으면 시장 폭을 보고하지 않는다.
+    #: 일부만 걷힌 표본으로 낸 등락 종목수는 틀린 값이지 잠정치가 아니다.
+    minimum_price_coverage = Decimal("0.90")
 
     def __init__(
         self,
         client: TossOpenAPIClient,
         *,
         intraday: bool = False,
+        universe: KOSPIUniverseCache | None = None,
         max_symbols: int | None = None,
     ) -> None:
         self.client = client
         self.intraday = intraday
+        self.universe = universe
         self.max_symbols = max_symbols
 
     @property
@@ -45,41 +57,148 @@ class TossBrokerageCollector:
         records: list[CollectorRecord] = []
         diagnostics: list[Mapping[str, Any]] = []
 
-        kospi_close = self._kospi_close(target_date)
-        records.append(self._record(target_date, "kospi_close", kospi_close, retrieved, "index_point"))
+        records.append(self._record(
+            target_date, "kospi_close", self._kospi_close(target_date), retrieved, "index_point",
+        ))
 
-        universe = self._eligible_universe(target_date)
-        if not universe:
-            raise CollectorError(
-                "stale_source",
-                "토스증권에서 유효 KOSPI 보통주 목록을 얻지 못했습니다.",
-                source=self.source_name,
-            )
-        records.append(
-            self._record(target_date, "eligible_kospi_count", Decimal(len(universe)), retrieved, "count")
-        )
+        # 국채 3년 수익률은 시장지표 카탈로그에 있어 토큰만으로 받을 수 있다.
+        # ECOS가 당일치를 아직 올리지 않았을 때 S7의 무위험 금리를 메운다.
+        # 회사채 AA-·BBB-와 국고채 총수익지수는 이 API에 없다.
+        yield_value = self._government_bond_3y()
+        if yield_value is not None:
+            records.append(self._record(
+                target_date, "government_bond_3y_yield", yield_value, retrieved, "percent",
+            ))
 
-        breadth = self._breadth_and_extremes(universe, target_date, diagnostics)
-        for field, unit in (
-            ("new_high_count", "count"),
-            ("new_low_count", "count"),
-            ("advances", "count"),
-            ("declines", "count"),
-            ("unchanged", "count"),
-        ):
-            records.append(self._record(target_date, field, Decimal(breadth[field]), retrieved, unit))
+        breadth, breadth_diagnostics = self._breadth(target_date, retrieved)
+        records.extend(breadth)
+        diagnostics.append(breadth_diagnostics)
 
         return CollectionBatch(
             records,
             raw_payload={
                 "method": "toss_open_api",
-                "endpoint": self.client.base_url,
-                "stage": self.status,
-                "universe_size": len(universe),
-                "covered_symbols": breadth["covered"],
+                "base_url": self.client.base_url,
+                "intraday": self.intraday,
             },
             diagnostics=diagnostics,
         )
+
+    def _breadth(
+        self, target_date: date, retrieved: datetime
+    ) -> tuple[list[CollectorRecord], Mapping[str, Any]]:
+        """오늘 현재가와 어제까지의 기준선으로 만든 시장 폭."""
+
+        if self.universe is None:
+            raise CollectorError(
+                "collector_schema_changed",
+                "KOSPI 모집단 기준선이 주어지지 않아 종목 집계를 만들 수 없습니다.",
+                source=self.source_name,
+                retryable=False,
+            )
+        # `lastPrice`는 언제나 '지금' 값이다. 지난 날짜에 붙이면 그날의 종가인
+        # 척하는 값이 되므로, 당일이 아니면 아예 만들지 않는다.
+        today = now_kst().date()
+        if target_date != today:
+            raise CollectorError(
+                "stale_source",
+                f"증권사 현재가는 당일({today.isoformat()})에만 쓸 수 있습니다; 대상일 {target_date.isoformat()}.",
+                source=self.source_name,
+                retryable=False,
+            )
+
+        reference = self.universe.reference_for(target_date)
+        symbols = sorted(reference.symbols)
+        if self.max_symbols is not None:
+            symbols = symbols[:self.max_symbols]
+
+        eligible = self._eligible_symbols(symbols, reference)
+        prices = self._latest_prices(eligible)
+        covered = [symbol for symbol in eligible if symbol in prices]
+        if not eligible:
+            raise CollectorError(
+                "stale_source",
+                "증권사 기본정보 확인 후 남은 유효 KOSPI 보통주가 0개입니다.",
+                source=self.source_name,
+            )
+        coverage = Decimal(len(covered)) / Decimal(len(eligible))
+        if coverage < self.minimum_price_coverage:
+            raise CollectorError(
+                "stale_source",
+                f"유효 종목 {len(eligible)}개 중 {len(covered)}개만 현재가를 받아 시장 폭을 낼 수 없습니다.",
+                source=self.source_name,
+                details={"eligible": len(eligible), "covered": len(covered)},
+            )
+
+        advances = declines = new_high = new_low = 0
+        for symbol in covered:
+            item = reference.symbols[symbol]
+            price = prices[symbol]
+            if price > item.previous_close:
+                advances += 1
+            elif price < item.previous_close:
+                declines += 1
+            # 52주 판정은 대상일 종가를 포함한 252거래일 기준이다. 오늘 값이
+            # 그 창의 최고(최저)와 같거나 그것을 넘으면 신고가(신저가)다.
+            if price >= item.highest_close:
+                new_high += 1
+            if price <= item.lowest_close:
+                new_low += 1
+
+        values = {
+            "eligible_kospi_count": Decimal(len(covered)),
+            "advances": Decimal(advances),
+            "declines": Decimal(declines),
+            "unchanged": Decimal(len(covered) - advances - declines),
+            "new_high_count": Decimal(new_high),
+            "new_low_count": Decimal(new_low),
+        }
+        records = [
+            self._record(target_date, field, value, retrieved, "count")
+            for field, value in values.items()
+        ]
+        return records, {
+            "universe": {
+                "reference_session": reference.session_date.isoformat(),
+                "reference_symbols": len(reference.symbols),
+                "after_brokerage_metadata": len(eligible),
+                "priced": len(covered),
+                "coverage": float(coverage),
+            }
+        }
+
+    def _eligible_symbols(self, symbols: Sequence[str], reference: SessionReference) -> list[str]:
+        """증권사 기본정보로 보통주·거래가능 여부를 한 번 더 거른다.
+
+        디스크의 KRX 일별 시세는 종목명과 종가만 남기므로 우선주 이름 규칙까지가
+        한계다. 보통주 여부와 거래 상태는 증권사가 심볼당 한 줄로 알려 주며, 그
+        조회는 200개씩 묶여 몇 번이면 끝난다.
+        """
+
+        eligible: list[str] = []
+        for row in self.client.stocks(symbols):
+            symbol = str(row.get("symbol", "")).strip()
+            if symbol not in reference.symbols:
+                continue
+            if not bool(row.get("isCommonShare")):
+                continue
+            if "KOSPI" not in str(row.get("market", "")).upper():
+                continue
+            if str(row.get("securityType", "")).upper() not in {"STOCK", ""}:
+                continue
+            if str(row.get("status", "")).upper() not in {"ACTIVE", "NORMAL", ""}:
+                continue
+            eligible.append(symbol)
+        return eligible
+
+    def _latest_prices(self, symbols: Sequence[str]) -> dict[str, Decimal]:
+        prices: dict[str, Decimal] = {}
+        for row in self.client.prices(symbols):
+            symbol = str(row.get("symbol", "")).strip()
+            value = self._decimal(row, "lastPrice", "closePrice", "price")
+            if symbol and value is not None and value > 0:
+                prices[symbol] = value
+        return prices
 
     def _record(
         self, target_date: date, field: str, value: Decimal, retrieved: datetime, unit: str
@@ -119,109 +238,28 @@ class TossBrokerageCollector:
             source=self.source_name,
         )
 
-    def _eligible_universe(self, target_date: date) -> list[str]:
-        """KOSPI 보통주 중 상장 252거래일 이상인 종목만 남긴다 (v2.1 6항)."""
+    def _government_bond_3y(self) -> Decimal | None:
+        """국채 3년 수익률(%). 받지 못하면 결측으로 두고 넘어간다.
 
-        symbols: list[str] = []
-        for row in self.client.stocks():
-            market = str(row.get("market", "")).upper()
-            if "KOSPI" not in market:
-                continue
-            if not bool(row.get("isCommonShare")):
-                continue
-            status = str(row.get("status", "")).upper()
-            if status and status not in {"NORMAL", "LISTED", "ACTIVE"}:
-                continue
-            if row.get("delistDate"):
-                continue
-            listed = parse_iso_date(row.get("listDate"))
-            # 252거래일은 대략 366일. 상장 초기 종목은 52주 고저가 자체가 없다.
-            if listed is not None and (target_date - listed).days < 366:
-                continue
-            symbol = str(row.get("symbol", "")).strip()
-            if symbol:
-                symbols.append(symbol)
-        symbols.sort()
-        return symbols[: self.max_symbols] if self.max_symbols else symbols
+        보조 항목이라 이것 하나 때문에 지수·시장 폭까지 잃을 이유가 없다.
+        """
 
-    def _breadth_and_extremes(
-        self, universe: Sequence[str], target_date: date, diagnostics: list[Mapping[str, Any]]
-    ) -> dict[str, int]:
-        counts = {
-            "new_high_count": 0, "new_low_count": 0,
-            "advances": 0, "declines": 0, "unchanged": 0, "covered": 0,
-        }
-        skipped: list[str] = []
-        for symbol in universe:
-            closes = self._closing_series(symbol, target_date)
-            if closes is None:
-                skipped.append(symbol)
-                continue
-            counts["covered"] += 1
-            today = closes[-1]
-            previous = closes[-2]
-            if today > previous:
-                counts["advances"] += 1
-            elif today < previous:
-                counts["declines"] += 1
-            else:
-                counts["unchanged"] += 1
-            window = closes[-self.history_sessions:]
-            if len(window) < self.history_sessions:
-                continue
-            if today >= max(window):
-                counts["new_high_count"] += 1
-            if today <= min(window):
-                counts["new_low_count"] += 1
-
-        if skipped:
-            diagnostics.append({
-                "code": "toss_symbols_skipped",
-                "count": len(skipped),
-                "sample": skipped[:10],
-                "message": "일봉 이력을 얻지 못해 등락·신고저 집계에서 제외한 종목",
-            })
-        # Breadth built from a fraction of the market is not breadth at all.
-        if counts["covered"] < len(universe) * 0.9:
-            raise CollectorError(
-                "stale_source",
-                f"토스증권에서 유효 종목의 {counts['covered']}/{len(universe)}만 조회되어 시장 폭을 만들지 않습니다.",
-                source=self.source_name,
-                details={"covered": counts["covered"], "universe": len(universe)},
-            )
-        return counts
-
-    def _closing_series(self, symbol: str, target_date: date) -> list[Decimal] | None:
-        """대상일을 마지막으로 하는 종가 계열. 대상일 자료가 없으면 None."""
-
-        rows = self.client.candles(symbol, count=200)
-        if len(rows) < self.history_sessions:
-            # 200개 상한 때문에 252거래일은 두 번에 나눠 받아야 한다.
-            oldest = min((parse_iso_date(row.get("timestamp")) for row in rows if row.get("timestamp")), default=None)
-            if oldest is not None:
-                rows = list(self.client.candles(symbol, count=200, before=oldest.isoformat())) + list(rows)
-
-        series: list[tuple[date, Decimal]] = []
-        for row in rows:
-            day = parse_iso_date(row.get("timestamp"))
-            value = self._decimal(row, "closePrice", "close")
-            if day is not None and value is not None and day <= target_date:
-                series.append((day, value))
-        if not series:
+        try:
+            row = self.client.index_price("KR_BOND_3Y")
+        except CollectorError:
             return None
-        series.sort(key=lambda item: item[0])
-        if series[-1][0] != target_date or len(series) < 2:
-            return None
-        return [value for _, value in series]
+        value = self._decimal(row, "lastPrice", "closePrice", "price")
+        return value if value is not None and value > 0 else None
 
     @staticmethod
     def _decimal(row: Mapping[str, Any], *keys: str) -> Decimal | None:
         for key in keys:
-            value = row.get(key)
-            if value in (None, "", "-"):
+            raw = row.get(key)
+            text = str(raw if raw is not None else "").replace(",", "").strip()
+            if not text:
                 continue
             try:
-                return Decimal(str(value).replace(",", ""))
+                return Decimal(text)
             except InvalidOperation:
                 continue
         return None

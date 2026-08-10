@@ -19,9 +19,14 @@ class TossOpenAPIClient:
 
     base_url = "https://openapi.tossinvest.com"
     token_path = "/oauth2/token"
-    #: The market-indicator group accepts only these symbols; anything else is
-    #: rejected by the service with `unsupported-symbol`.
+    #: The market-indicator group accepts only these eight symbols; anything else
+    #: is rejected by the service with `unsupported-symbol`. Bond symbols carry a
+    #: yield in percent, and support daily candles only.
     index_symbols = ("KOSPI", "KOSDAQ")
+    bond_symbols = ("KR_BOND_2Y", "KR_BOND_3Y", "KR_BOND_5Y", "KR_BOND_10Y", "KR_BOND_20Y", "KR_BOND_30Y")
+    indicator_symbols = index_symbols + bond_symbols
+    #: 조회 계열 엔드포인트가 한 번에 받는 심볼 수 상한.
+    symbols_per_request = 200
 
     def __init__(
         self,
@@ -107,19 +112,42 @@ class TossOpenAPIClient:
         return self._rows(payload, endpoint="market-indicators/candles")
 
     def index_price(self, symbol: str) -> Mapping[str, Any]:
+        if symbol not in self.indicator_symbols:
+            raise CollectorError(
+                "collector_schema_changed",
+                f"토스증권 시장지표가 지원하지 않는 심볼입니다: {symbol}",
+                source="토스증권",
+                retryable=False,
+            )
         payload = self.get("/api/v1/market-indicators/prices", {"symbols": symbol})
         rows = self._rows(payload, endpoint="market-indicators/prices")
         match = next((row for row in rows if str(row.get("symbol", "")).upper() == symbol), None)
         if match is None:
             raise CollectorError(
                 "stale_source",
-                f"토스증권이 {symbol} 현재 지수를 반환하지 않았습니다.",
+                f"토스증권이 {symbol} 현재 값을 반환하지 않았습니다.",
                 source="토스증권",
             )
         return match
 
-    def stocks(self) -> list[Mapping[str, Any]]:
-        return self._rows(self.get("/api/v1/stocks"), endpoint="stocks")
+    def stocks(self, symbols: Sequence[str]) -> list[Mapping[str, Any]]:
+        """종목 기본 정보. 심볼을 받는 조회이지 전 종목 열거가 아니다.
+
+        전 종목을 돌려주는 창구는 이 API에 없다. 파라미터 없이 부르면 400
+        `invalid-request`가 오며, 예전에는 그것을 전 종목 목록으로 기대해
+        증권사 경로 전체가 첫 요청에서 무너졌다.
+        """
+
+        return self._chunked("/api/v1/stocks", symbols, endpoint="stocks")
+
+    def _chunked(self, path: str, symbols: Sequence[str], *, endpoint: str) -> list[Mapping[str, Any]]:
+        collected: list[Mapping[str, Any]] = []
+        for start in range(0, len(symbols), self.symbols_per_request):
+            chunk = symbols[start:start + self.symbols_per_request]
+            if not chunk:
+                continue
+            collected.extend(self._rows(self.get(path, {"symbols": ",".join(chunk)}), endpoint=endpoint))
+        return collected
 
     def candles(self, symbol: str, *, count: int = 200, before: str | None = None) -> list[Mapping[str, Any]]:
         payload = self.get(
@@ -131,12 +159,7 @@ class TossOpenAPIClient:
     def prices(self, symbols: Sequence[str]) -> list[Mapping[str, Any]]:
         """Latest price for up to 200 symbols per call, as the service allows."""
 
-        collected: list[Mapping[str, Any]] = []
-        for start in range(0, len(symbols), 200):
-            chunk = symbols[start:start + 200]
-            payload = self.get("/api/v1/prices", {"symbols": ",".join(chunk)})
-            collected.extend(self._rows(payload, endpoint="prices"))
-        return collected
+        return self._chunked("/api/v1/prices", symbols, endpoint="prices")
 
     def _request(
         self,
