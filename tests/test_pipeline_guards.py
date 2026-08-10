@@ -24,10 +24,36 @@ from scripts.run_kospi_fgi import (
     app_database_has_final,
     discover_bootstrap_dates,
     discover_catch_up_dates,
+    prune_stale_progress_files,
     run_bootstrap,
     run_catch_up,
     select_target_date,
 )
+
+
+class StartupTests(unittest.TestCase):
+    """main()이 수집에 닿기 전에 하는 일들.
+
+    이 구간은 어떤 테스트도 부르지 않아, `datetime.time`을 같은 이름으로 import해
+    `time` 모듈을 가려 버린 것이 패키징된 앱에서야 드러났다. 실행 첫 몇 줄이
+    죽으면 그 뒤 무엇을 고쳐 놓았든 아무 소용이 없다.
+    """
+
+    def test_stale_progress_files_are_pruned_and_live_ones_survive(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory)
+            stale = data_dir / "fgi-progress-abandoned.json"
+            live = data_dir / "fgi-progress-running.json"
+            other = data_dir / "kospi_fgi_v2_1_raw.csv"
+            for path in (stale, live, other):
+                path.write_text("{}", encoding="utf-8")
+            os.utime(stale, (0, 0))
+
+            prune_stale_progress_files(data_dir)
+
+            self.assertFalse(stale.exists(), "버려진 진행 파일은 지워야 합니다.")
+            self.assertTrue(live.exists(), "방금 갱신된 진행 파일은 실행 중인 작업의 것입니다.")
+            self.assertTrue(other.exists(), "진행 파일이 아닌 것은 건드리면 안 됩니다.")
 
 
 class PipelineGuardTests(unittest.TestCase):

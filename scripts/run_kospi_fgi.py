@@ -9,7 +9,10 @@ import os
 import sqlite3
 import sys
 import time
-from datetime import date, datetime, time, timedelta
+# `time` 모듈이 이미 위에서 import돼 있다. datetime.time을 같은 이름으로 들이면
+# 그것을 가려 prune_stale_progress_files()의 time.time()이 죽는다.
+from datetime import date, datetime, timedelta
+from datetime import time as clock_time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -373,7 +376,7 @@ def anomaly_messages(issues: Sequence[Mapping[str, Any]]) -> list[str]:
 
 #: 정규장 마감 15:30 뒤 증권사 일봉에 그날 종가가 실릴 때까지의 여유.
 #: 이 시각 전이면 현재가로 장중 잠정치를, 뒤면 종가로 장 종료 후 잠정치를 만든다.
-CLOSE_QUOTE_AVAILABLE_AT = time(15, 40)
+CLOSE_QUOTE_AVAILABLE_AT = clock_time(15, 40)
 
 
 def today_provisional_request(
