@@ -170,6 +170,31 @@ class ProvisionalPipelineTests(unittest.TestCase):
             self.assertEqual(outcome.result.coverage, Decimal("100.0"))
             self.assertEqual(writer.load_result(TARGET).status, "provisional_close")  # type: ignore[union-attr]
 
+    def test_a_failed_source_is_missing_not_corrupt(self) -> None:
+        """자료원 하나가 쉬어 가도 그날이 '자료 오염'으로 분류되면 안 된다.
+
+        수집 실패는 값 없는 자리표시자를 남긴다. 그 자리표시자에는 단위도 계열
+        식별자도 없으니, 단위·계열 무결성 검사가 그것까지 세면 결측이어야 할 날이
+        차단 사유가 되어 잠정치가 나올 길이 막힌다.
+        """
+
+        now = datetime(2026, 8, 4, 13, 30, tzinfo=SEOUL)
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline, _ = self.make(directory, {
+                # 금리와 국고채 TR을 주는 자료원이 통째로 실패한 상황.
+                "ecos_rate": StubCollector(error=CollectorError("collector_source_error", "미공개", source="ECOS")),
+                "bond_index": StubCollector(error=CollectorError("stale_source", "미공개", source="KRX")),
+                "toss_brokerage": StubCollector(self.records(BROKERAGE_FIELDS, "provisional_intraday", now)),
+            })
+            outcome = pipeline.run(TARGET, now=now, intraday=True)
+
+            corruption = [
+                issue for issue in outcome.validation_issues
+                if issue["status"] == "validation_failed"
+            ]
+            self.assertEqual(corruption, [], "값이 없는 자리표시자를 무결성 위반으로 세면 안 됩니다.")
+            self.assertEqual(outcome.status, "intraday_provisional")
+
     def test_an_uncovered_failure_still_blocks_the_day(self) -> None:
         """확정 경로 불변: 아무도 메우지 못한 구멍은 그대로 그날을 막는다."""
 

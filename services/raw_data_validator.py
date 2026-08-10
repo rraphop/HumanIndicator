@@ -178,14 +178,18 @@ class RawDataValidator:
         if call_value is not None and call_value <= 0:
             issues.append(ValidationIssue("validation_failed", "call_option_value", "PCR 분모가 0 이하입니다.", {}))
 
+        # 값이 없는 레코드는 수집 실패의 자리표시자다. 단위도 계열도 실려 있을 리
+        # 없으므로, 이미 결측으로 보고된 것을 단위·계열 무결성 위반으로 한 번 더
+        # 세면 안 된다. 그렇게 세면 자료원 하나가 쉬어 간 날이 결측이 아니라
+        # 자료 오염으로 분류되어, 잠정치가 나올 수 있는 날까지 막혔다.
         for field in ("government_bond_3y_yield", "corporate_aa_3y_yield", "corporate_bbb_3y_yield"):
             record = by_field.get(field)
-            if record and record.unit != "percent":
+            if record and record.value is not None and record.unit != "percent":
                 issues.append(ValidationIssue("validation_failed", field, "금리 단위가 percent가 아닙니다.", {"unit": record.unit}))
 
         bond = by_field.get("ktb_total_return_index")
         previous_bond = previous.get("ktb_total_return_index")
-        if bond and previous_bond:
+        if bond and previous_bond and bond.value is not None and previous_bond.value is not None:
             current_series = str(bond.metadata.get("series_id", ""))
             previous_series = str(previous_bond.metadata.get("series_id", ""))
             if not current_series or current_series != previous_series:

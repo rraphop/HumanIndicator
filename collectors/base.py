@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import io
 import json
 import re
@@ -185,6 +186,22 @@ def csv_rows(payload: bytes, *, source: str) -> list[dict[str, str]]:
     return rows
 
 
+def read_error_body(error: urllib.error.HTTPError, *, limit: int = 400) -> str:
+    """자료원이 오류 응답에 담아 보낸 설명. 읽을 수 없으면 빈 문자열.
+
+    거절 사유를 진단하는 데 이만한 것이 없으므로, 본문을 읽다 실패했다고 해서
+    원래의 HTTP 오류를 가려서는 안 된다. 무슨 일이 있어도 문자열을 돌려준다.
+    """
+
+    try:
+        data = error.read()
+        if (error.headers.get("Content-Encoding") or "").lower() == "gzip":
+            data = gzip.decompress(data)
+        return data[:limit].decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+
+
 class HTTPTransport:
     def __init__(self, timeout: float = 30.0, user_agent: str = "HumanIndicator-KOSPI-FGI/2.1"):
         self.timeout = timeout
@@ -213,11 +230,14 @@ class HTTPTransport:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 return response.read(), dict(response.headers.items()), response.geturl()
         except urllib.error.HTTPError as error:
+            # 자료원이 거절 사유를 본문에 적어 보내는 경우가 많다. 그것을 버리면
+            # 상태 코드만 남아, 미리 적어 둔 추측성 문구가 실제 사유를 덮는다.
+            # 토스의 "IP address not allowed"가 그렇게 사라져 승인 문제로 오인됐다.
             raise CollectorError(
                 "collector_network_error",
                 f"공개 자료 요청 실패: {error}",
                 source=urllib.parse.urlsplit(url).netloc,
-                details={"url": url, "http_status": error.code},
+                details={"url": url, "http_status": error.code, "response_body": read_error_body(error)},
             ) from error
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, socket.timeout) as error:
             raise CollectorError(

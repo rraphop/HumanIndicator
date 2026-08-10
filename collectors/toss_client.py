@@ -158,8 +158,17 @@ class TossOpenAPIClient:
                     message = {
                         400: "토스증권이 요청을 처리하지 못했습니다(HTTP 400). 대상일과 요청 규격을 확인하세요.",
                         401: "토스증권이 자격증명을 인정하지 않았습니다(HTTP 401). 저장된 값을 다시 확인하세요.",
-                        403: "토스증권이 접근을 거부했습니다(HTTP 403). 해당 API 사용 승인 상태를 확인하세요.",
+                        403: "토스증권이 접근을 거부했습니다(HTTP 403).",
                     }[status]
+                    # 서버가 사유를 적어 보냈으면 그것이 우리 추측보다 언제나 낫다.
+                    # `IP address not allowed`가 미리 적어 둔 "승인 상태를 확인하세요"에
+                    # 덮이는 바람에, 실제로는 허용 IP 미등록이던 것을 승인 문제로
+                    # 오래 오해했다.
+                    reason = self._server_reason(error)
+                    if reason:
+                        message = f"{message} 사유: {reason}"
+                    elif status == 403:
+                        message = f"{message} 허용 IP 등록과 API 사용 승인 상태를 확인하세요."
                     # A rejected token must not be reused on the next call.
                     self._token = None
                     raise CollectorError(
@@ -167,7 +176,11 @@ class TossOpenAPIClient:
                         message,
                         source="토스증권",
                         retryable=False,
-                        details={"http_status": status, "url": url.split("?", 1)[0]},
+                        details={
+                            "http_status": status,
+                            "url": url.split("?", 1)[0],
+                            "server_reason": reason,
+                        },
                     ) from error
                 retryable = status is None or status in {408, 429} or (isinstance(status, int) and status >= 500)
                 if error.code != "collector_network_error" or not retryable or attempt >= self.retry_attempts:
@@ -175,6 +188,34 @@ class TossOpenAPIClient:
                 if self.retry_delay:
                     time.sleep(self.retry_delay * (2 ** (attempt - 1)))
         raise CollectorError("collector_network_error", "토스증권 요청을 반복 실패했습니다.", source="토스증권")
+
+    @staticmethod
+    def _server_reason(error: CollectorError) -> str:
+        """오류 응답에 담긴 토스의 설명. 읽어낼 것이 없으면 빈 문자열.
+
+        토스는 OAuth2 표준 형식(`error` / `error_description`)으로 사유를 적어
+        보낸다. 진단에 쓰는 값이므로 형식이 달라져도 예외로 번지지 않게 한다.
+        """
+
+        body = str(error.details.get("response_body") or "").strip()
+        if not body:
+            return ""
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError:
+            return body[:200]
+        if not isinstance(payload, Mapping):
+            return body[:200]
+        # 표준 OAuth2 응답과 BFF 공통 envelope 두 가지를 모두 본다.
+        nested = payload.get("error")
+        if isinstance(nested, Mapping):
+            payload = nested
+        parts = [
+            str(payload.get(key, "")).strip()
+            for key in ("error_description", "message", "error", "code")
+        ]
+        unique = [part for index, part in enumerate(parts) if part and part not in parts[:index]]
+        return " / ".join(unique)[:200]
 
     @staticmethod
     def _decode(body: bytes, *, endpoint: str) -> Mapping[str, Any]:

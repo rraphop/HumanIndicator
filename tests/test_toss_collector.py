@@ -181,6 +181,52 @@ class TossCollectorTests(unittest.TestCase):
         self.assertFalse(raised.exception.retryable)
         self.assertIsNone(client._token, "거부된 토큰은 다음 호출에 재사용하면 안 된다.")
 
+    def test_the_servers_own_reason_reaches_the_operator(self) -> None:
+        """거절 사유는 자료원이 알고 있다. 우리 추측이 그것을 덮으면 안 된다.
+
+        토스는 허용 IP에 없는 곳에서 부르면 `IP address not allowed`라고 정확히
+        알려 준다. 그 본문을 버리고 "API 사용 승인 상태를 확인하세요"라는 미리 적어
+        둔 문구만 보여 주는 바람에, 등록만 하면 될 일을 승인 문제로 오해했다.
+        """
+
+        transport = FakeTransport()
+        client = TossOpenAPIClient("id", "secret", transport=transport, retry_delay=0)
+
+        def blocked(url, **kwargs):
+            raise CollectorError(
+                "collector_network_error", "denied", source="토스증권",
+                details={
+                    "http_status": 403,
+                    "response_body": json.dumps({
+                        "error": "access_denied",
+                        "error_description": "IP address not allowed",
+                    }),
+                },
+            )
+
+        transport.request = blocked
+        with self.assertRaises(CollectorError) as raised:
+            client.access_token()
+
+        self.assertIn("IP address not allowed", str(raised.exception))
+        self.assertEqual(raised.exception.details["server_reason"],
+                         "IP address not allowed / access_denied")
+        self.assertNotIn("승인 상태를 확인하세요", str(raised.exception),
+                         "서버가 사유를 알려 줬으면 추측성 문구를 덧붙이지 않는다.")
+
+    def test_a_silent_rejection_still_suggests_where_to_look(self) -> None:
+        transport = FakeTransport()
+        client = TossOpenAPIClient("id", "secret", transport=transport, retry_delay=0)
+
+        def blocked(url, **kwargs):
+            raise CollectorError("collector_network_error", "denied", source="토스증권",
+                                 details={"http_status": 403})
+
+        transport.request = blocked
+        with self.assertRaises(CollectorError) as raised:
+            client.access_token()
+        self.assertIn("허용 IP", str(raised.exception))
+
     def test_missing_credentials_fail_before_any_request(self) -> None:
         client = TossOpenAPIClient("", "", transport=FakeTransport())
         self.assertFalse(client.is_configured)
