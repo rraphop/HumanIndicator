@@ -25,18 +25,31 @@ struct ReleaseNote: Identifiable {
     var id: String { version }
 }
 
-/// 버전 규칙과 지금까지의 변경 내역.
+/// 지금까지의 변경 내역.
 ///
 /// 앱 버전은 `Packaging/Info.plist` 한 곳에서만 정의하며, 여기 첫 항목의
 /// 버전과 일치해야 한다.
+///
+/// 자리 올림 규칙은 이 주석에만 둔다. 화면에 내보내지 않는다.
+/// - 첫째 자리: 큰 기능이 새로 들어가거나 산식·저장 형식이 근본적으로 바뀔 때.
+/// - 둘째 자리: 기존 기능에 추가·변화·수정이 있을 때.
+/// - 셋째 자리: 기능은 그대로 두고 잘못된 동작만 고칠 때.
 enum ReleaseHistory {
-    static let scheme: [(position: String, meaning: String, example: String)] = [
-        ("첫째 자리", "메이저 — 큰 기능이 새로 들어가거나 산식·저장 형식이 근본적으로 바뀔 때", "1.x.x → 2.0.0"),
-        ("둘째 자리", "기능 — 기존 기능에 추가·변화·수정이 있을 때", "1.4.0 → 1.5.0"),
-        ("셋째 자리", "버그 수정 — 기능은 그대로 두고 잘못된 동작만 고칠 때", "1.5.0 → 1.5.1"),
-    ]
-
     static let notes: [ReleaseNote] = [
+        ReleaseNote(
+            version: "1.5.2",
+            date: "2026-08-10",
+            kind: .patch,
+            summary: "장중·장 종료 후 잠정치가 실제로 나오게 고쳤습니다",
+            details: [
+                "1.2.0에 만들어 둔 잠정치 두 단계가 한 번도 산출되지 않고 있었습니다. 검증 단계가 증권사 값을 확정값이 아니라는 이유로 막고 있었습니다.",
+                "장중에는 증권사 현재가로 S1·S2·S3를 갱신하고 나머지 넷은 전 거래일 점수를 잇습니다. 거래소가 장중에 공개하지 않는 항목이라 결측이 정상입니다.",
+                "장 종료 후에는 KRX가 아직 공개하지 않은 값만 증권사 종가로 메웁니다. 아무도 메우지 못한 항목이 있으면 그날은 그대로 보류됩니다.",
+                "잠정치는 확정치를 대체하지 않습니다. 대시보드에 단계 이름과 함께 따로 표시되고, 확정치가 나오면 교체됩니다.",
+                "종합 대시보드의 30일 추이 그래프가 마우스를 움직일 때마다 전 기간을 다시 정렬하던 문제를 고쳤습니다.",
+                "업데이트 내역을 데이터 관리에서 분리해 메뉴 항목으로 옮겼습니다.",
+            ]
+        ),
         ReleaseNote(
             version: "1.5.1",
             date: "2026-08-10",
@@ -123,4 +136,65 @@ enum ReleaseHistory {
             ]
         ),
     ]
+}
+
+/// 업데이트 내역 화면.
+///
+/// 데이터 관리 화면 맨 아래에 딸려 있던 것을 메뉴의 독립 항목으로 옮겼다.
+/// 자료를 다루는 화면과 읽을거리는 성격이 달라, 설정을 만지러 들어간 사람이
+/// 긴 변경 내역을 지나쳐 스크롤할 이유가 없다.
+struct ReleaseNotesView: View {
+    private var installedVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("업데이트 내역").font(.largeTitle.bold())
+                    Text("현재 설치된 버전 \(installedVersion)").foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(ReleaseHistory.notes) { note in
+                        noteCard(note)
+                    }
+                }
+            }
+            .padding(24)
+        }
+        .navigationTitle("업데이트 내역")
+    }
+
+    private func noteCard(_ note: ReleaseNote) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(note.version)
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                Text(note.kind.rawValue)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(note.kind.color.opacity(0.15), in: Capsule())
+                    .foregroundStyle(note.kind.color)
+                if note.version == installedVersion {
+                    Label("설치됨", systemImage: "checkmark.circle.fill")
+                        .font(.caption2.weight(.semibold)).foregroundStyle(.green)
+                }
+                Spacer()
+                Text(note.date).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+            }
+            Text(note.summary).font(.callout.weight(.medium))
+            ForEach(Array(note.details.enumerated()), id: \.offset) { _, line in
+                HStack(alignment: .top, spacing: 6) {
+                    Text("·").foregroundStyle(.secondary)
+                    Text(line).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
 }

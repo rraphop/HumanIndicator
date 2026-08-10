@@ -11,7 +11,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 from collectors.base import CollectionBatch, CollectorError, CollectorRecord
 from .chart_refresher import ChartRefresher
 from .fgi_calculator import FGICalculationError, FGICalculator, FGIResult
-from .raw_data_validator import REQUIRED_FIELDS, RawDataValidator
+from .raw_data_validator import PROVISIONAL_STATUSES, REQUIRED_FIELDS, RawDataValidator
 from .result_writer import ResultWriter
 from .trading_calendar import SEOUL, TradingCalendar
 
@@ -101,7 +101,9 @@ class DailyFGIPipeline:
                 (),
                 (),
             )
-        attempt = self._register_attempt(target_date, now_kst, force=force)
+        # 3회 제한은 마감 후 확정 재시도를 위한 것이다. 장중 잠정치는 장이 열려
+        # 있는 동안 몇 번이고 다시 뽑는 것이 정상이므로 그 예산을 쓰지 않는다.
+        attempt = self._register_attempt(target_date, now_kst, force=force or intraday)
         failures: list[Mapping[str, Any]] = []
         all_records: list[CollectorRecord] = []
         payloads: dict[str, Any] = {}
@@ -239,7 +241,8 @@ class DailyFGIPipeline:
             failures=failures,
             validation_issues=[issue.as_dict() for issue in validation.issues],
         )
-        if failures or not validation.valid:
+        blocking_failures = self._blocking_failures(failures, target_records, intraday=intraday)
+        if blocking_failures or not validation.valid:
             status = validation.status if not validation.valid else "collection_failed"
             self._log(target_date, now_kst, attempt, status, failures, [issue.as_dict() for issue in validation.issues])
             self._report_progress(1.0, "원자료 수집 중단", status)
@@ -294,6 +297,46 @@ class DailyFGIPipeline:
         self._log(target_date, now_kst, attempt, result.status, [], advisories)
         self._report_progress(1.0, "계산 완료", target_date.isoformat())
         return PipelineOutcome(target_date, result.status, attempt, result, (), advisories)
+
+    def _blocking_failures(
+        self,
+        failures: Sequence[Mapping[str, Any]],
+        target_records: Sequence[CollectorRecord],
+        *,
+        intraday: bool,
+    ) -> list[Mapping[str, Any]]:
+        """The failures that must stop the day, out of everything that went wrong.
+
+        A collector failure only matters if it left a required field without a
+        value. The supplementary brokerage runs after KRX and fills the same
+        fields, so KRX not having published today's figures yet is exactly the
+        situation the 장 종료 후 잠정치 exists for -- blocking on it made that
+        tier unreachable. A hole nothing filled still blocks, so the confirmed
+        path is unchanged: it only ever reaches here with every field final.
+
+        An intraday run is the one case where the KRX failures are expected
+        rather than informative -- the exchange publishes nothing mid-session --
+        so they are recorded and stepped over, and 12항 carries the components
+        they would have fed.
+        """
+
+        if intraday:
+            return []
+        usable = {"final"} | PROVISIONAL_STATUSES
+        covered = {
+            record.field for record in target_records
+            if record.value is not None and record.status in usable
+        }
+        blocking = []
+        for failure in failures:
+            collector = str(failure.get("collector", ""))
+            if collector not in self.expected_fields:
+                # An unrecognised source cannot be reasoned about; keep it fatal.
+                blocking.append(failure)
+                continue
+            if not (set(self.expected_fields[collector]) & REQUIRED_FIELDS) <= covered:
+                blocking.append(failure)
+        return blocking
 
     @staticmethod
     def _has_complete_final_raw(records: Sequence[CollectorRecord], target_date: date) -> bool:

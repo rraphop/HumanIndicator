@@ -15,6 +15,56 @@ private struct DashboardTrendPoint: Identifiable {
     var id: Date { date }
 }
 
+/// Everything the dashboard reads out of the snapshot list, derived once.
+///
+/// Hovering the trend chart writes this view's own state, so SwiftUI re-runs
+/// `body` -- and the trend section was sorting the whole history, walking it
+/// three more times for the two series and the hover lookup, and scanning it
+/// again for the headline figures, on every single mouse move. None of it can
+/// change while the data does not, so it is settled here instead and the view
+/// keeps it for as long as the snapshots are unchanged.
+private struct DashboardSeries {
+    let history: [MarketSnapshot]
+    let humanPoints: [DashboardTrendPoint]
+    let fearGreedPoints: [DashboardTrendPoint]
+    let hoverDates: [Date]
+    let domain: ClosedRange<Date>
+    let latest: MarketSnapshot?
+    let latestFearGreed: MarketSnapshot?
+    let latestProvisionalFearGreed: MarketSnapshot?
+    private let byDate: [Date: MarketSnapshot]
+
+    init(_ snapshots: [MarketSnapshot]) {
+        // 호출자는 최신순으로 넘긴다. 이미 정렬돼 있으면 다시 정렬하지 않는다.
+        let history = zip(snapshots, snapshots.dropFirst()).allSatisfy { $0.timestamp >= $1.timestamp }
+            ? snapshots.reversed().map { $0 }
+            : snapshots.sorted { $0.timestamp < $1.timestamp }
+        self.history = history
+        self.humanPoints = history.compactMap { snapshot in
+            snapshot.humanScore.map { DashboardTrendPoint(date: snapshot.timestamp, value: $0) }
+        }
+        self.fearGreedPoints = history.compactMap { snapshot in
+            snapshot.fearGreedScore.map { DashboardTrendPoint(date: snapshot.timestamp, value: $0) }
+        }
+        self.hoverDates = history.map(\.timestamp)
+        self.byDate = Dictionary(history.map { ($0.timestamp, $0) }, uniquingKeysWith: { _, later in later })
+        self.latest = snapshots.first
+        self.latestFearGreed = IndicatorEngine.preferredFearGreedSnapshot(in: snapshots)
+        self.latestProvisionalFearGreed = IndicatorEngine.latestProvisionalFearGreedSnapshot(in: snapshots)
+
+        guard let first = history.first?.timestamp, let last = history.last?.timestamp else {
+            let now = Date.now
+            self.domain = now...now.addingTimeInterval(86_400)
+            return
+        }
+        // 최신 값이 프레임 가장자리에 붙지 않도록 오른쪽에 여백을 둔다.
+        let span = max(last.timeIntervalSince(first), 86_400)
+        self.domain = first...last.addingTimeInterval(min(max(span * 0.05, 86_400), 5 * 86_400))
+    }
+
+    func snapshot(at date: Date) -> MarketSnapshot? { byDate[date] }
+}
+
 struct DashboardView: View {
     let snapshots: [MarketSnapshot]
     @EnvironmentObject private var viewModel: AppViewModel
@@ -23,8 +73,16 @@ struct DashboardView: View {
     @State private var trendScrollPosition = Date.distantPast
     private static let trendWindow: TimeInterval = 30 * 86_400
 
-    private var latest: MarketSnapshot? { snapshots.first }
-    private var latestFearGreed: MarketSnapshot? { IndicatorEngine.preferredFearGreedSnapshot(in: snapshots) }
+    /// 마우스를 움직여도 다시 만들지 않는다. 이 뷰가 다시 생성될 때만 바뀐다.
+    private let series: DashboardSeries
+
+    init(snapshots: [MarketSnapshot]) {
+        self.snapshots = snapshots
+        self.series = DashboardSeries(snapshots)
+    }
+
+    private var latest: MarketSnapshot? { series.latest }
+    private var latestFearGreed: MarketSnapshot? { series.latestFearGreed }
     private var combined: Double? {
         IndicatorEngine.combinedScore(
             humanScore: latest?.humanScore,
@@ -66,6 +124,21 @@ struct DashboardView: View {
                             if let timestamp = latestFearGreed?.timestamp {
                                 Text(timestamp.koreanTimestamp).font(.caption2).foregroundStyle(.secondary)
                             }
+                        }
+                        // 확정치가 아직 없는 오늘 값은 확정치를 밀어내지 않고
+                        // 그 아래에 단계 이름과 함께 붙는다.
+                        if let provisional = series.latestProvisionalFearGreed,
+                           let score = provisional.fearGreedScore,
+                           let status = provisional.fearGreedStatus {
+                            Divider().padding(.vertical, 1)
+                            HStack(spacing: 6) {
+                                Text(status.displayName)
+                                    .font(.caption2.weight(.semibold)).foregroundStyle(.orange)
+                                Text(score.formatted(.number.precision(.fractionLength(1))))
+                                    .font(.caption.weight(.bold)).monospacedDigit()
+                            }
+                            Text(provisional.timestamp.koreanTimestamp)
+                                .font(.caption2).foregroundStyle(.secondary)
                         }
                     }
                     MetricCard("종합 시장 신호", icon: "point.3.connected.trianglepath.dotted") {
@@ -119,18 +192,10 @@ struct DashboardView: View {
 
     private var trendSection: some View {
         // 전 기간을 담되 30일 창으로 보여 준다. 두 손가락 좌우 스크롤로 이동한다.
-        let history = snapshots.sorted { $0.timestamp < $1.timestamp }
-        let humanPoints = history.compactMap { snapshot in
-            snapshot.humanScore.map { DashboardTrendPoint(date: snapshot.timestamp, value: $0) }
-        }
-        let fearGreedPoints = history.compactMap { snapshot -> DashboardTrendPoint? in
-            guard let score = snapshot.fearGreedScore else { return nil }
-            return DashboardTrendPoint(date: snapshot.timestamp, value: score)
-        }
-        let hoveredSnapshot = hoveredTrendDate.flatMap { date in
-            history.first { $0.timestamp == date }
-        }
-        let hoveredPoint = hoveredSnapshot.flatMap(makeHoverPoint)
+        // 계열은 이미 만들어져 있고, 여기서는 마우스가 가리킨 하루만 찾는다.
+        let humanPoints = series.humanPoints
+        let fearGreedPoints = series.fearGreedPoints
+        let hoveredPoint = hoveredTrendDate.flatMap(series.snapshot(at:)).flatMap(makeHoverPoint)
         return SectionCard("30일 추이", subtitle: "인간지표 최종 점수와 공포·탐욕 지수 · 두 손가락 좌우 스크롤로 이동") {
             GeometryReader { geometry in
             Chart {
@@ -167,50 +232,38 @@ struct DashboardView: View {
                 }
             }
             .chartForegroundStyleScale(["인간지표": Color.teal, "공포·탐욕": Color.orange])
-            .chartXScale(domain: trendDomain(history))
+            .chartXScale(domain: series.domain)
             .chartYScale(domain: 0...100)
             .chartYAxis { AxisMarks(position: .leading, values: [0, 20, 40, 50, 60, 80, 100]) }
             .chartScrollableAxes(.horizontal)
             .chartXVisibleDomain(length: Self.trendWindow)
             .chartScrollPosition(x: $trendScrollPosition)
-            .chartDateHover(dates: history.map(\.timestamp), selection: $hoveredTrendDate)
+            .chartDateHover(dates: series.hoverDates, selection: $hoveredTrendDate)
             .background {
                 HorizontalScrollEventMonitor { delta in
-                    scrollTrend(by: delta, plotWidth: geometry.size.width, history: history)
+                    scrollTrend(by: delta, plotWidth: geometry.size.width)
                 }
             }
             }
             .frame(height: 260)
         }
-        .onAppear { alignTrendToLatest(history) }
+        .onAppear { alignTrendToLatest() }
     }
 
-    /// Keep the newest point clear of the frame edge. This chart does not
-    /// scroll, so the margin is only there to make the last day readable.
-    private func alignTrendToLatest(_ history: [MarketSnapshot]) {
-        guard trendScrollPosition == .distantPast, let last = history.last?.timestamp,
-              let first = history.first?.timestamp else { return }
+    private func alignTrendToLatest() {
+        guard trendScrollPosition == .distantPast, let last = series.history.last?.timestamp,
+              let first = series.history.first?.timestamp else { return }
         trendScrollPosition = max(first, last.addingTimeInterval(-Self.trendWindow))
     }
 
-    private func scrollTrend(by horizontalDelta: CGFloat, plotWidth: CGFloat,
-                             history: [MarketSnapshot]) {
-        guard let first = history.first?.timestamp, let last = history.last?.timestamp else { return }
+    private func scrollTrend(by horizontalDelta: CGFloat, plotWidth: CGFloat) {
+        guard let first = series.history.first?.timestamp,
+              let last = series.history.last?.timestamp else { return }
         let latestStart = max(first, last.addingTimeInterval(-Self.trendWindow))
         guard first < latestStart else { return }
         let shift = -Double(horizontalDelta / max(plotWidth, 1)) * Self.trendWindow
         hoveredTrendDate = nil
         trendScrollPosition = min(max(trendScrollPosition.addingTimeInterval(shift), first), latestStart)
-    }
-
-    private func trendDomain(_ history: [MarketSnapshot]) -> ClosedRange<Date> {
-        guard let first = history.first?.timestamp, let last = history.last?.timestamp else {
-            let now = Date.now
-            return now...now.addingTimeInterval(86_400)
-        }
-        let span = max(last.timeIntervalSince(first), 86_400)
-        let end = last.addingTimeInterval(min(max(span * 0.05, 86_400), 5 * 86_400))
-        return first...end
     }
 
     private func makeHoverPoint(for snapshot: MarketSnapshot) -> DashboardHoverPoint? {

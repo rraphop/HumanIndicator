@@ -28,6 +28,21 @@ enum IndicatorEngine {
             .max { $0.timestamp < $1.timestamp }
     }
 
+    /// 확정치보다 뒤에 붙은 잠정치. 확정치를 밀어내지 않고 그 옆에 선다.
+    ///
+    /// 오늘 값은 거래소가 확정하기 전까지 여기로만 들어온다. 확정치와 그래프의
+    /// 계약은 그대로다 -- 저 둘은 계속 거래소가 확정한 값만 본다.
+    static func latestProvisionalFearGreedSnapshot(in snapshots: [MarketSnapshot]) -> MarketSnapshot? {
+        let confirmedThrough = preferredFearGreedSnapshot(in: snapshots)?.timestamp
+        return snapshots
+            .filter { snapshot in
+                guard snapshot.fearGreedScore != nil,
+                      let status = snapshot.fearGreedStatus, !status.isFinal else { return false }
+                return confirmedThrough.map { snapshot.timestamp > $0 } ?? true
+            }
+            .max { $0.timestamp < $1.timestamp }
+    }
+
     static func finalFearGreedSnapshots(in snapshots: [MarketSnapshot]) -> [MarketSnapshot] {
         snapshots
             .filter { $0.fearGreedScore != nil && $0.fearGreedStatus == .final }

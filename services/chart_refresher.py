@@ -26,7 +26,8 @@ class ChartRefresher:
     def refresh(self, raw_records: Sequence[CollectorRecord] | None = None) -> date:
         if self.cache_path.exists():
             self.cache_path.unlink()
-        rows = [row for row in self.writer.read_csv(self.writer.results_path) if row.get("status") == "final"]
+        stored_rows = self.writer.read_csv(self.writer.results_path)
+        rows = [row for row in stored_rows if row.get("status") == "final"]
         if not rows:
             raise ChartRefreshError("그래프에 반영할 final 결과가 없습니다.")
         rows.sort(key=lambda row: row["date"])
@@ -40,13 +41,30 @@ class ChartRefresher:
                 f"그래프 마지막 날짜({latest_result_date})와 원자료 마지막 final 날짜({latest_raw_date})가 다릅니다."
             )
         if self.app_database_path:
-            for row in rows:
+            # 확정치 캐시(CSV)와 달리 앱에는 잠정치도 넘긴다. 앱이 그 단계를
+            # 표시할 수 있어야 장중·장 종료 후 값이 화면에 나온다. 확정된 날을
+            # 잠정치로 되돌리는 일은 upsert 쪽에서 막는다.
+            for row in self._app_database_rows(stored_rows):
                 self._upsert_app_database(row)
             self._upsert_kospi_candles()
         reread = self.writer.read_csv(self.cache_path)
         if not reread or date.fromisoformat(reread[-1]["date"]) != latest_result_date:
             raise ChartRefreshError("그래프 캐시의 최신 표시 날짜 검증에 실패했습니다.")
         return latest_result_date
+
+    @staticmethod
+    def _app_database_rows(stored_rows: Sequence[Mapping[str, str]]) -> list[Mapping[str, str]]:
+        """Result rows the app should see, one per date, newest status winning.
+
+        A date can hold only one row in the result store, so this is really just
+        a filter: every calculated status the app knows how to display, in date
+        order, with the ones it has no rendering for left out.
+        """
+
+        displayable = {"final", "provisional_close", "intraday_provisional"}
+        rows = [row for row in stored_rows if row.get("status") in displayable]
+        rows.sort(key=lambda row: row["date"])
+        return rows
 
     def _latest_complete_raw_date(
         self, raw_records: Sequence[CollectorRecord] | None = None
@@ -175,24 +193,30 @@ class ChartRefresher:
             for item in components
         ]
         encoded = json.dumps(metrics, ensure_ascii=False, separators=(",", ":")).encode()
+        status = row.get("status") or "final"
         connection = sqlite3.connect(path, timeout=30)
         try:
             connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute("SELECT fear_greed_status FROM market_snapshots WHERE day_key = ?", (row["date"],)).fetchone()
             if existing:
+                # 확정된 날은 잠정치로 되돌리지 않는다. 같은 날을 장중에 여러 번
+                # 계산하고 마감 후 확정으로 올리는 순서만 허용된다.
+                if existing[0] == "final" and status != "final":
+                    connection.rollback()
+                    return
                 connection.execute(
-                    """UPDATE market_snapshots SET fear_greed_score=?, fear_greed_status='final',
+                    """UPDATE market_snapshots SET fear_greed_score=?, fear_greed_status=?,
                     calculated_at=?, data_cutoff_at=?, data_source=?, component_metrics=?, imported_at=?
                     WHERE day_key=?""",
-                    (float(row["fear_greed_score"]), calculated_at, cutoff, row["data_source"], encoded, datetime.now().timestamp(), row["date"]),
+                    (float(row["fear_greed_score"]), status, calculated_at, cutoff, row["data_source"], encoded, datetime.now().timestamp(), row["date"]),
                 )
             else:
                 connection.execute(
                     """INSERT INTO market_snapshots (
                     day_key,timestamp,fear_greed_score,fear_greed_status,calculated_at,data_cutoff_at,
                     post_count,data_source,imported_at,keyword_metrics,source_metrics,hourly_metrics,component_metrics
-                    ) VALUES (?,?,?,'final',?,?,0,?,?,CAST('[]' AS BLOB),CAST('[]' AS BLOB),CAST('[]' AS BLOB),?)""",
-                    (row["date"], timestamp, float(row["fear_greed_score"]), calculated_at, cutoff, row["data_source"], datetime.now().timestamp(), encoded),
+                    ) VALUES (?,?,?,?,?,?,0,?,?,CAST('[]' AS BLOB),CAST('[]' AS BLOB),CAST('[]' AS BLOB),?)""",
+                    (row["date"], timestamp, float(row["fear_greed_score"]), status, calculated_at, cutoff, row["data_source"], datetime.now().timestamp(), encoded),
                 )
             connection.commit()
         except Exception:

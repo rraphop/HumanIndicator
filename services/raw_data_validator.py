@@ -40,6 +40,11 @@ class ValidationIssue:
         return {"status": self.status, "field": self.field, "message": self.message, "details": dict(self.details)}
 
 
+# Raw statuses that carry a real observation which the exchange has not confirmed
+# yet: a brokerage's closing quote after the session, or its live quote during it.
+PROVISIONAL_STATUSES = frozenset({"provisional_close", "provisional_intraday"})
+
+
 # A `manual_review` issue means "an unusual but internally consistent value was
 # observed", not "this data is unusable". Treating it as fatal used to stop the
 # catch-up loop for good: one large index move left every later trading day
@@ -52,7 +57,13 @@ class ValidationIssue:
 # previous index. Blocking here would pre-empt that policy and, as it did before,
 # stop a whole catch-up on the first incomplete day. Integrity failures -- wrong
 # date, wrong unit, duplicated field, changed bond series -- still block.
-ADVISORY_STATUSES = frozenset({"manual_review", "missing"})
+# The provisional statuses are advisory for the same reason, and blocking them
+# made the whole supplementary-source path unreachable: a brokerage value is what
+# the 잠정치 tiers are made of, and refusing it here meant the calculator -- which
+# already knows how to accept one and mark the day non-final for it -- never ran.
+# Nothing here can promote such a day to `final`; only the calculator decides the
+# status, and any unofficial input it consumes leaves the day provisional.
+ADVISORY_STATUSES = frozenset({"manual_review", "missing"}) | PROVISIONAL_STATUSES
 
 
 @dataclass(frozen=True)
@@ -141,9 +152,14 @@ class RawDataValidator:
                 # Collectors insert a nil placeholder with their concrete failure
                 # status.  Preserve that root cause instead of turning every
                 # authentication/network error into another generic `missing`.
-                status = record.status if record.status != "final" else "missing"
+                # Mid-session there is no root cause to preserve: the exchange
+                # publishes none of this until the close, so a live run treats an
+                # empty required field as the plain gap 12항 already covers.
+                status = "missing" if intraday else record.status if record.status != "final" else "missing"
                 message = "필수 원자료 수집에 실패했습니다." if status != "missing" else "필수 원자료가 없습니다."
                 issues.append(ValidationIssue(status, field, message, {}))
+            elif record.status in PROVISIONAL_STATUSES:
+                issues.append(ValidationIssue(record.status, field, "거래소 확정값이 아닌 보조 자료원 값입니다.", {"source": record.source}))
             elif record.status != "final":
                 issues.append(ValidationIssue(record.status, field, "필수 원자료가 final 상태가 아닙니다.", {}))
 

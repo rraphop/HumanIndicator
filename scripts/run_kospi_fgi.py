@@ -9,7 +9,7 @@ import os
 import sqlite3
 import sys
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -57,6 +57,14 @@ def arguments() -> argparse.Namespace:
 
 
 ACTIVE_RUN_FILENAME = "kospi_fgi_v2_1_active_run.json"
+
+#: 하루가 정상적으로 산출된 것으로 보는 상태들. v2.1 12항의 잠정치와 전 거래일
+#: 지수 유지가 여기 포함되는 것은, 그것들이 실패가 아니라 그 규칙이 지시한 결과이기
+#: 때문이다. `provisional_missing_data`는 이 이름들이 정리되기 전의 표기다.
+CATCH_UP_SUCCESS_STATUSES = frozenset({
+    "final", "already_final", "provisional_close", "intraday_provisional",
+    "carried_forward", "provisional_missing_data",
+})
 
 
 class ProgressReporter:
@@ -301,7 +309,7 @@ def main() -> int:
         )
         progress.set_target(target_date)
         progress.report(0.02, "거래일 확인", target_date.isoformat())
-        if args.date is not None and not args.force and not args.bootstrap and app_database_has_final(app_db, target_date):
+        if (args.date is not None or args.intraday) and not args.force and not args.bootstrap and app_database_has_final(app_db, target_date):
             progress.report(1.0, "기존 확정값 사용", target_date.isoformat())
             print(json.dumps({
                 "date": target_date.isoformat(),
@@ -322,7 +330,10 @@ def main() -> int:
                 force=args.force,
                 progress=progress,
             )
-        if args.date is None:
+        # `--intraday`는 대상일이 오늘로 정해져 있고 확정을 만들지 않으므로
+        # 누락 따라잡기 경로로 보내면 안 된다. 그 경로는 intraday 플래그를
+        # 전달하지 않아, 지금까지 장중 계산은 18:05 게이트에서 끝나 버렸다.
+        if args.date is None and not args.intraday:
             return run_catch_up(
                 pipeline,
                 writer,
@@ -330,6 +341,7 @@ def main() -> int:
                 target_date,
                 now,
                 progress=progress,
+                provisional_today=today_provisional_request(now, calendar, pipeline),
             )
         outcome = pipeline.run(target_date, now=now, force=args.force, intraday=args.intraday)
     except RuntimeError as error:
@@ -346,7 +358,7 @@ def main() -> int:
         "validation_issues": list(outcome.validation_issues),
         "anomalies": anomaly_messages(outcome.validation_issues),
     }, ensure_ascii=False, indent=2))
-    return 0 if outcome.status in {"final", "already_final", "skipped"} else 2
+    return 0 if outcome.status in CATCH_UP_SUCCESS_STATUSES | {"skipped"} else 2
 
 
 def anomaly_messages(issues: Sequence[Mapping[str, Any]]) -> list[str]:
@@ -357,6 +369,63 @@ def anomaly_messages(issues: Sequence[Mapping[str, Any]]) -> list[str]:
         for issue in issues
         if issue.get("status") in ADVISORY_STATUSES
     ]
+
+
+#: 정규장 마감 15:30 뒤 증권사 일봉에 그날 종가가 실릴 때까지의 여유.
+#: 이 시각 전이면 현재가로 장중 잠정치를, 뒤면 종가로 장 종료 후 잠정치를 만든다.
+CLOSE_QUOTE_AVAILABLE_AT = time(15, 40)
+
+
+def today_provisional_request(
+    now: datetime, calendar: TradingCalendar, pipeline: DailyFGIPipeline
+) -> tuple[date, bool] | None:
+    """오늘 잠정치를 뽑아야 하면 (대상일, 장중 여부), 아니면 None.
+
+    확정 경로는 KRX가 공개한 날까지만 다룬다 -- Open API를 쓰면 그 날은 늘 어제다.
+    그래서 오늘 값은 보조 자료원을 가진 이 경로에서만 나올 수 있다. 보조 자료원이
+    없으면 채울 것이 없으므로 아무것도 하지 않는다.
+    """
+
+    if "toss_brokerage" not in pipeline.collectors:
+        return None
+    now_kst = now.astimezone(SEOUL)
+    today = now_kst.date()
+    if not calendar.is_krx_trading_day(today, allow_unconfirmed_weekday=True):
+        return None
+    return today, now_kst.time() < CLOSE_QUOTE_AVAILABLE_AT
+
+
+def run_today_provisional(
+    pipeline: DailyFGIPipeline,
+    writer: ResultWriter,
+    request: tuple[date, bool],
+    now: datetime,
+    *,
+    progress: ProgressReporter,
+) -> dict[str, Any]:
+    """오늘의 장중 또는 장 종료 후 잠정치 한 번.
+
+    확정 경로가 이미 끝난 뒤에 도는 보조 단계다. 여기서 무엇이 실패하든 앞서
+    계산한 확정치를 뒤집지 않으므로, 실패는 결과에 실려 나갈 뿐 예외로 올리지
+    않는다.
+    """
+
+    day, intraday = request
+    label = "장중 잠정치" if intraday else "장 종료 후 잠정치"
+    if day in writer.final_result_dates():
+        return {"date": day.isoformat(), "stage": label, "status": "already_final"}
+    progress.report(0.97, label, day.isoformat())
+    try:
+        outcome = pipeline.run(day, now=now, force=True, intraday=intraday)
+    except (RuntimeError, CollectorError) as error:
+        return {"date": day.isoformat(), "stage": label, "status": "blocked", "message": str(error)}
+    return {
+        "date": day.isoformat(),
+        "stage": label,
+        "status": outcome.status,
+        "result": outcome.result.as_dict() if outcome.result else None,
+        "failures": list(outcome.failures),
+    }
 
 
 def select_target_date(now: datetime, calendar: TradingCalendar, *, krx_open_api: bool = False) -> date:
@@ -384,10 +453,29 @@ def run_catch_up(
     now: datetime,
     *,
     progress: ProgressReporter | None = None,
+    provisional_today: tuple[date, bool] | None = None,
 ) -> int:
     """Calculate every missing KRX trading day through the latest target."""
 
     progress = progress or ProgressReporter(None)
+
+    def finish(payload: dict[str, Any], code: int) -> int:
+        """확정 경로 결과를 내보내되, 오늘 잠정치를 한 칸 더 실어 준다.
+
+        순서가 중요하다. 잠정치는 결측 구성요소를 전 거래일 점수로 잇기 때문에
+        직전 확정일이 먼저 계산돼 있어야 한다. 확정 경로가 대상으로 삼는 날은
+        KRX가 공개한 날까지이고 -- Open API를 쓰면 언제나 어제다 -- 오늘 값은
+        보조 자료원을 쓰는 이 단계에서만 나온다.
+        """
+
+        if provisional_today is not None:
+            payload["provisional"] = run_today_provisional(
+                pipeline, writer, provisional_today, now, progress=progress
+            )
+            progress.report(1.0, "계산 완료", payload["provisional"]["date"])
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return code
+
     final_dates = writer.final_result_dates()
     last_final = max(final_dates) if final_dates else None
     progress.report(
@@ -398,7 +486,7 @@ def run_catch_up(
 
     if last_final is not None and last_final >= target_date:
         progress.report(1.0, "최신 계산 완료", target_date.isoformat())
-        print(json.dumps({
+        return finish({
             "date": target_date.isoformat(),
             "status": "already_final",
             "attempt": 0,
@@ -406,8 +494,7 @@ def run_catch_up(
             "calculated_count": 0,
             "failures": [],
             "validation_issues": [],
-        }, ensure_ascii=False, indent=2))
-        return 0
+        }, 0)
 
     blocker: CollectorError | None = None
     if last_final is None:
@@ -442,7 +529,7 @@ def run_catch_up(
     missing = [day for day in candidates if day not in final_dates]
     if not missing:
         progress.report(1.0, "최신 계산 완료", target_date.isoformat())
-        print(json.dumps({
+        return finish({
             "date": target_date.isoformat(),
             "status": "already_final",
             "attempt": 0,
@@ -450,8 +537,7 @@ def run_catch_up(
             "calculated_count": 0,
             "failures": [],
             "validation_issues": [],
-        }, ensure_ascii=False, indent=2))
-        return 0
+        }, 0)
 
     calculated: list[date] = []
     anomalies: list[str] = []
@@ -466,9 +552,10 @@ def run_catch_up(
         # A previous transient failure must not permanently block this date.
         last_outcome = pipeline.run(day, now=now, force=True)
         # 12항의 잠정치와 전일 지수 유지도 그날의 정상적인 산출 결과다.
-        if last_outcome.status not in {
-            "final", "already_final", "provisional_missing_data", "carried_forward",
-        }:
+        # `provisional_close`는 계산기가 실제로 내보내는 이름이다. 예전 이름을
+        # 그대로 두는 바람에, 보조 자료원으로 채운 날이 나오면 그날부터 따라잡기
+        # 전체가 중단됐다.
+        if last_outcome.status not in CATCH_UP_SUCCESS_STATUSES:
             progress.report(1.0, "누락 계산 중단", f"{day.isoformat()} · {index + 1:,}/{total:,}")
             print(json.dumps({
                 "date": day.isoformat(),
@@ -489,7 +576,7 @@ def run_catch_up(
 
     reached = max(calculated) if calculated else target_date
     progress.report(1.0, "누락 계산 완료", f"{len(calculated):,}거래일 · {reached.isoformat()}")
-    print(json.dumps({
+    return finish({
         "date": reached.isoformat(),
         "status": "catchup_partial" if blocker is not None else "final",
         "attempt": last_outcome.attempt if last_outcome else 0,
@@ -499,8 +586,7 @@ def run_catch_up(
         "failures": [blocker.as_dict()] if blocker is not None else [],
         "validation_issues": [],
         "anomalies": anomalies,
-    }, ensure_ascii=False, indent=2))
-    return 2 if blocker is not None else 0
+    }, 2 if blocker is not None else 0)
 
 
 def discover_catch_up_dates(

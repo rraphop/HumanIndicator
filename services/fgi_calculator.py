@@ -212,7 +212,13 @@ class FGICalculator:
             ))
 
         # v2.1 12항: 3개 이상 결측이면 신규 산출하지 않고 전 거래일 지수를 유지한다.
-        if len(missing) >= 3:
+        # 이 규칙은 그날의 공식 지수에 대한 것이라 장중 잠정치에는 적용하지 않는다.
+        # 장중에는 옵션 대금·VKOSPI·국고채 TR을 주는 자료원이 없어 S4~S7이 언제나
+        # 결측이고, 규칙을 그대로 걸면 장중 잠정치는 무조건 전일값이 되어 존재할
+        # 이유가 없어진다. 대신 결측 구성요소는 전 거래일 점수를 잇고, 장중에
+        # 실제로 움직이는 S1·S2·S3만 그날 값으로 반영한다. 그렇게 나온 값은
+        # `intraday_provisional`이며 확정치가 될 수 없다.
+        if len(missing) >= 3 and not intraday:
             if previous_result is None:
                 raise FGICalculationError(
                     "결측 3개 이상이며 유지할 전 거래일 지수가 없습니다: " + ", ".join(missing)

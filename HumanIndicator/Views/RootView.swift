@@ -5,6 +5,7 @@ enum AppSection: String, CaseIterable, Identifiable {
     case human = "인간지표"
     case fearGreed = "KOSPI 공포·탐욕"
     case data = "데이터 관리"
+    case releaseNotes = "업데이트 내역"
 
     var id: String { rawValue }
     var icon: String {
@@ -13,6 +14,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .human: "person.3.sequence.fill"
         case .fearGreed: "chart.line.uptrend.xyaxis"
         case .data: "externaldrive.fill.badge.plus"
+        case .releaseNotes: "sparkles.rectangle.stack"
         }
     }
 }
@@ -46,6 +48,7 @@ struct RootView: View {
                 case .human: HumanDetailView(snapshots: store.snapshots)
                 case .fearGreed: FearGreedView(snapshots: store.snapshots)
                 case .data: DataManagementView(snapshots: store.snapshots)
+                case .releaseNotes: ReleaseNotesView()
                 }
 
                 Text("Made by rraphop")
