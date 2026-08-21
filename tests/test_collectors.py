@@ -5,11 +5,12 @@ import gzip
 import os
 import tempfile
 import unittest
+import unittest.mock
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from collectors.base import CollectorError
+from collectors.base import CollectorError, HTTPTransport
 from collectors.bond_index_collector import BondIndexCollector
 from collectors.ecos_rate_collector import ECOSRateCollector
 from collectors.krx_client import KRXDataClient
@@ -431,6 +432,55 @@ class CollectorParsingTests(unittest.TestCase):
         self.assertEqual(batch.records[0].field, "kospi_close")
         self.assertEqual(batch.records[0].value, Decimal("6358.95"))
         self.assertIn("date=2026-08-04", batch.records[0].source_url_or_dataset + "?date=2026-08-04")
+
+
+class HTTPTransportHeaderTests(unittest.TestCase):
+    """자료원이 정한 Content-Type은 기본값이 덮어쓰지 않는다."""
+
+    def sent_headers(self, **kwargs) -> dict[str, str]:
+        captured: dict[str, str] = {}
+
+        class FakeResponse:
+            status = 200
+            headers = {}
+
+            def read(self):
+                return b"{}"
+
+            def geturl(self):
+                return "https://example.test/"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            captured.update(request.headers)
+            return FakeResponse()
+
+        with unittest.mock.patch("urllib.request.urlopen", fake_urlopen):
+            HTTPTransport().request("https://example.test/", method="POST", **kwargs)
+        # urllib normalises header names to Capitalised-Form.
+        return {key.lower(): value for key, value in captured.items()}
+
+    def test_the_default_form_content_type_carries_a_charset(self) -> None:
+        headers = self.sent_headers(form={"grant_type": "client_credentials"})
+        self.assertEqual(headers["content-type"], "application/x-www-form-urlencoded; charset=UTF-8")
+
+    def test_a_declared_content_type_survives(self) -> None:
+        headers = self.sent_headers(
+            form={"grant_type": "client_credentials"},
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(headers["content-type"], "application/x-www-form-urlencoded")
+
+    def test_a_declared_content_type_survives_a_json_body(self) -> None:
+        headers = self.sent_headers(
+            json_body={"a": 1}, headers={"Content-Type": "application/json; charset=UTF-8"}
+        )
+        self.assertEqual(headers["content-type"], "application/json; charset=UTF-8")
 
 
 if __name__ == "__main__":

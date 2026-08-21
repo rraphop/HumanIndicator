@@ -219,12 +219,18 @@ class HTTPTransport:
         body: bytes | None = None
         request_headers = {"User-Agent": self.user_agent, "Accept": "*/*"}
         request_headers.update(headers or {})
+        # 자료원이 Content-Type을 직접 정한 경우에는 그것을 남긴다. 게이트웨이
+        # 중에는 헤더를 글자 그대로 대조해, 여기서 붙이는 charset 하나 때문에
+        # 본문을 읽어 보지도 않고 거절하는 곳이 있다.
+        declared = "Content-Type" in request_headers
         if form is not None:
             body = urllib.parse.urlencode({key: str(value) for key, value in form.items()}).encode()
-            request_headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+            if not declared:
+                request_headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
         elif json_body is not None:
             body = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
-            request_headers["Content-Type"] = "application/json"
+            if not declared:
+                request_headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=body, headers=request_headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
