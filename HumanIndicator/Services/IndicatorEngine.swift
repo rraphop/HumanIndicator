@@ -21,26 +21,26 @@ enum IndicatorEngine {
         }
     }
 
-    /// 기본 화면과 그래프에는 최신 확정치만 사용한다.
+    /// 화면의 현재값은 상태보다 날짜를 먼저 본다.
+    ///
+    /// 어제 확정치가 있더라도 오늘 장중·장 종료 후 잠정치가 생겼다면 오늘 값을
+    /// 보여 준다. 같은 날짜에 여러 단계가 함께 들어온 예외적인 경우에만
+    /// 확정치 > 장 종료 후 잠정치 > 장중 잠정치 순으로 고른다.
     static func preferredFearGreedSnapshot(in snapshots: [MarketSnapshot]) -> MarketSnapshot? {
         snapshots
-            .filter { $0.fearGreedScore != nil && $0.fearGreedStatus == .final }
-            .max { $0.timestamp < $1.timestamp }
+            .filter { $0.fearGreedScore != nil && $0.fearGreedStatus != nil }
+            .max { lhs, rhs in
+                if lhs.timestamp != rhs.timestamp { return lhs.timestamp < rhs.timestamp }
+                return statusRank(lhs.fearGreedStatus) < statusRank(rhs.fearGreedStatus)
+            }
     }
 
-    /// 확정치보다 뒤에 붙은 잠정치. 확정치를 밀어내지 않고 그 옆에 선다.
-    ///
-    /// 오늘 값은 거래소가 확정하기 전까지 여기로만 들어온다. 확정치와 그래프의
-    /// 계약은 그대로다 -- 저 둘은 계속 거래소가 확정한 값만 본다.
-    static func latestProvisionalFearGreedSnapshot(in snapshots: [MarketSnapshot]) -> MarketSnapshot? {
-        let confirmedThrough = preferredFearGreedSnapshot(in: snapshots)?.timestamp
-        return snapshots
-            .filter { snapshot in
-                guard snapshot.fearGreedScore != nil,
-                      let status = snapshot.fearGreedStatus, !status.isFinal else { return false }
-                return confirmedThrough.map { snapshot.timestamp > $0 } ?? true
-            }
-            .max { $0.timestamp < $1.timestamp }
+    /// 차트도 날짜별 최신 단계 하나를 사용한다. 잠정치가 확정되면 같은 날짜의
+    /// 점만 확정치로 바뀌고, 그 전까지는 잠정치가 차트의 마지막 점이 된다.
+    static func displayableFearGreedSnapshots(in snapshots: [MarketSnapshot]) -> [MarketSnapshot] {
+        Dictionary(grouping: snapshots, by: \.dayKey)
+            .compactMap { preferredFearGreedSnapshot(in: $0.value) }
+            .sorted { $0.timestamp < $1.timestamp }
     }
 
     static func finalFearGreedSnapshots(in snapshots: [MarketSnapshot]) -> [MarketSnapshot] {
@@ -64,7 +64,7 @@ enum IndicatorEngine {
     }
 
     static func fearGreedChanges(in snapshots: [MarketSnapshot]) -> FearGreedChange {
-        let values = finalFearGreedSnapshots(in: snapshots).reversed().compactMap { snapshot in
+        let values = displayableFearGreedSnapshots(in: snapshots).reversed().compactMap { snapshot in
             snapshot.fearGreedScore.map { (snapshot.timestamp, $0) }
         }
         guard let current = values.first?.1 else {
@@ -77,6 +77,58 @@ enum IndicatorEngine {
         return FearGreedChange(daily: change(at: 1), weekly: change(at: 5), monthly: change(at: 20))
     }
 
+    private static func statusRank(_ status: FearGreedCalculationStatus?) -> Int {
+        switch status {
+        case .final: 3
+        case .provisionalClose, .provisionalMissingData, .carriedForward: 2
+        case .intradayProvisional, .provisionalIntraday: 1
+        case nil: 0
+        }
+    }
+
+    static func isDayInProgress(_ timestamp: Date, now: Date = .now) -> Bool {
+        DateKey.make(timestamp) == DateKey.make(now)
+    }
+
+    /// 하루치 게시물 집계가 인간지표 점수로 쓸 만한지 판정한다.
+    static func humanDataStatus(for snapshot: MarketSnapshot?) -> HumanDataStatus {
+        guard let snapshot, snapshot.humanScore != nil else { return .insufficient(.notCalculated) }
+        let posts = snapshot.postCount
+        guard posts >= HumanDataPolicy.minimumPostCount else { return .insufficient(.fewPosts(posts)) }
+        // 출처별 집계를 담지 않는 옛 가져오기 기록은 0으로 들어온다. 출처 정보가
+        // 없다는 이유만으로 이미 저장된 점수를 지우지 않는다.
+        let sources = snapshot.sources.count
+        if sources > 0 && sources < HumanDataPolicy.minimumSourceCount {
+            return .insufficient(.fewSources(sources))
+        }
+        return posts < HumanDataPolicy.lowSamplePostCount ? .lowSample(posts) : .sufficient
+    }
+
+    /// 인간지표 계열 화면이 기준으로 삼을 날짜.
+    ///
+    /// KST 자정이 지나면 그날 행이 공포·탐욕 계산으로 먼저 생기고 게시물은 아직
+    /// 0건이다. 그 빈 행을 대표값으로 잡으면 인간지표가 통째로 사라진 것처럼
+    /// 보이므로, 기준을 채운 마지막 날을 고른다.
+    static func preferredHumanSnapshot(in snapshots: [MarketSnapshot]) -> MarketSnapshot? {
+        snapshots
+            .filter { humanDataStatus(for: $0).hasDisplayableScore }
+            .max { $0.timestamp < $1.timestamp }
+    }
+
+    /// 가장 최근 날짜가 기준에 못 미칠 때 화면에 함께 내보낼 고지.
+    ///
+    /// 보여 주는 값이 오늘 것이 아니라는 사실과 그 이유를 같이 알린다.
+    static func humanDataNotice(in snapshots: [MarketSnapshot]) -> String? {
+        guard let newest = snapshots.max(by: { $0.timestamp < $1.timestamp }) else { return nil }
+        let status = humanDataStatus(for: newest)
+        guard let shortfall = status.shortfall else { return nil }
+        guard let fallback = preferredHumanSnapshot(in: snapshots) else {
+            return "\(newest.dayKey)은 \(shortfall.reason)이라 인간지표를 만들지 못했습니다."
+        }
+        guard fallback.dayKey != newest.dayKey else { return nil }
+        return "\(newest.dayKey)은 \(shortfall.reason)이라 \(fallback.dayKey) 값을 보여 줍니다."
+    }
+
     static func accuracies(in snapshots: [MarketSnapshot]) -> [AccuracyMetric] {
         // KOSPI 종가가 있는 행만 거래일로 간주해 주말·휴일 게시물 행이 horizon을 밀지 않게 한다.
         let ordered = snapshots
@@ -87,7 +139,9 @@ enum IndicatorEngine {
             var samples = 0
             for index in ordered.indices {
                 let futureIndex = index + horizon
+                // 화면에서 감춘 날의 점수는 적중률의 신호로도 세지 않는다.
                 guard ordered.indices.contains(futureIndex),
+                      humanDataStatus(for: ordered[index]).hasDisplayableScore,
                       let signal = ordered[index].humanScore,
                       let currentClose = ordered[index].kospiClose,
                       let futureClose = ordered[futureIndex].kospiClose,
@@ -110,6 +164,71 @@ enum IndicatorEngine {
         }
     }
 }
+
+/// 인간지표 하루치 자료의 충족 기준.
+///
+/// 뉴스 RSS는 하루가 시작되면 그날치를 몇 건씩 흘려보낸다. 자정 직후에는 대개
+/// 0건이고, 그런 날을 그대로 대표값 자리에 올리면 지표가 사라진 것처럼 보인다.
+/// 어느 날짜를 화면에 올릴 수 있는지는 여기서 한 번만 정하고, 대시보드·상세·추이
+/// 그래프가 모두 같은 판정을 쓴다. 산식 근거는 `docs/인간지표_계산산식_v1.0.txt`
+/// 9항의 표본·출처 항목이다.
+enum HumanDataPolicy {
+    /// 점수를 표시할 최소 표본. 게시물 하나의 점수는 ±2.5까지 나오므로, 5건이면
+    /// 기사 한 건이 그날 원점수를 10점 넘게 흔들지 못한다.
+    static let minimumPostCount = 5
+    /// 이 아래는 값을 보여 주되 표본이 적다고 함께 알린다.
+    static let lowSamplePostCount = 10
+    /// 한 곳에서만 모인 날은 군중 심리가 아니라 그 매체의 논조다.
+    static let minimumSourceCount = 2
+}
+
+/// 기준에 못 미친 이유. 화면에는 이 문장을 그대로 내보낸다.
+enum HumanDataShortfall: Equatable {
+    case notCalculated
+    case fewPosts(Int)
+    case fewSources(Int)
+
+    var reason: String {
+        switch self {
+        case .notCalculated:
+            "게시물 집계 없음"
+        case .fewPosts(let count):
+            "게시물 \(count)건으로 기준 \(HumanDataPolicy.minimumPostCount)건 미달"
+        case .fewSources(let count):
+            "출처 \(count)곳으로 기준 \(HumanDataPolicy.minimumSourceCount)곳 미달"
+        }
+    }
+}
+
+/// 하루치 자료의 판정 결과.
+enum HumanDataStatus: Equatable {
+    case sufficient
+    case lowSample(Int)
+    case insufficient(HumanDataShortfall)
+
+    /// 점수·신호·그래프의 점·적중률 표본에 올릴 수 있는지.
+    var hasDisplayableScore: Bool {
+        switch self {
+        case .sufficient, .lowSample: true
+        case .insufficient: false
+        }
+    }
+
+    var shortfall: HumanDataShortfall? {
+        if case .insufficient(let shortfall) = self { return shortfall }
+        return nil
+    }
+
+    /// 값 옆에 함께 붙일 짧은 표시. 기준을 채운 날은 아무것도 붙이지 않는다.
+    var badge: String? {
+        switch self {
+        case .sufficient: nil
+        case .lowSample(let count): "저표본 \(count)건"
+        case .insufficient(let shortfall): shortfall.reason
+        }
+    }
+}
+
 
 enum InterestRateUnit: String {
     case percent

@@ -84,6 +84,28 @@ final class IndicatorEngineTests: XCTestCase {
         )
     }
 
+    func testFGIAutomationTreatsBothProvisionalStagesAsSuccessfulResults() throws {
+        for status in ["intraday_provisional", "provisional_close"] {
+            let output = """
+            {"date":"2026-08-10","status":"\(status)","attempt":1,"failures":[]}
+            """
+            let outcome = try FGIAutomationService.parseOutcome(output, fallbackError: "", exitCode: 0)
+            XCTAssertTrue(outcome.succeeded)
+        }
+        let intraday = try FGIAutomationService.parseOutcome(
+            "{\"date\":\"2026-08-10\",\"status\":\"intraday_provisional\"}",
+            fallbackError: "",
+            exitCode: 0
+        )
+        let close = try FGIAutomationService.parseOutcome(
+            "{\"date\":\"2026-08-10\",\"status\":\"provisional_close\"}",
+            fallbackError: "",
+            exitCode: 0
+        )
+        XCTAssertEqual(intraday.statusDisplayName, "장중 잠정치")
+        XCTAssertEqual(close.statusDisplayName, "장 종료 후 잠정치")
+    }
+
     func testFGIOpenAPIAuthorizationFailureHasActionableMessage() throws {
         let output = """
         {
@@ -406,6 +428,60 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertNotNil(store.snapshots.first?.fearGreedScore)
     }
 
+    @MainActor
+    func testSnapshotStoreKeepsIntradayStageUntilNextIntradayCalculation() throws {
+        let database = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".sqlite3")
+        defer {
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(atPath: database.path + suffix)
+            }
+        }
+        let store = SnapshotStore(databasePath: database.path)
+
+        func record(
+            _ dayText: String,
+            status: FearGreedCalculationStatus,
+            score: Double,
+            calculatedText: String
+        ) throws -> ImportedRecord {
+            let day = try XCTUnwrap(DateParser.parse(dayText))
+            let calculated = try XCTUnwrap(DateParser.parse(calculatedText))
+            return ImportedRecord(
+                timestamp: day, humanRawScore: nil, humanScore: nil, confidence: nil,
+                fearGreedScore: score, kospiOpen: nil, kospiHigh: nil, kospiLow: nil,
+                kospiClose: nil, postCount: nil, positiveRatio: nil, neutralRatio: nil,
+                negativeRatio: nil, dataSource: "테스트", keywords: nil, sources: nil,
+                hourly: nil, components: [], fearGreedStatus: status,
+                fearGreedCalculatedAt: calculated, fearGreedDataCutoffAt: calculated
+            )
+        }
+
+        try store.upsert([record(
+            "2026-08-10", status: .intradayProvisional, score: 47.2,
+            calculatedText: "2026-08-10 14:58:12"
+        )])
+        try store.upsert([record(
+            "2026-08-10", status: .provisionalClose, score: 50.9,
+            calculatedText: "2026-08-10 15:30:00"
+        )])
+        XCTAssertEqual(store.fearGreedStageSnapshots[.intraday]?.fearGreedScore, 47.2)
+        XCTAssertEqual(store.fearGreedStageSnapshots[.close]?.fearGreedScore, 50.9)
+
+        try store.upsert([record(
+            "2026-08-11", status: .provisionalClose, score: 52.0,
+            calculatedText: "2026-08-11 15:30:00"
+        )])
+        XCTAssertEqual(store.fearGreedStageSnapshots[.intraday]?.dayKey, "2026-08-10")
+
+        try store.upsert([record(
+            "2026-08-11", status: .intradayProvisional, score: 49.1,
+            calculatedText: "2026-08-11 10:15:03"
+        )])
+        XCTAssertEqual(store.fearGreedStageSnapshots[.intraday]?.dayKey, "2026-08-11")
+        XCTAssertEqual(store.fearGreedStageSnapshots[.intraday]?.fearGreedScore, 49.1)
+    }
+
     func testV21AuditLogContainsRawPercentileSourceAndBothScores() throws {
         let inputs = makeV21Inputs(count: v21FullHistoryCount)
         let now = calculationNow(after: inputs)
@@ -461,7 +537,7 @@ final class IndicatorEngineTests: XCTestCase {
                 timestamp: calendar.date(byAdding: .day, value: day, to: base)!, humanRawScore: nil,
                 humanScore: score, confidence: nil, fearGreedScore: nil,
                 kospiOpen: close, kospiHigh: close, kospiLow: close, kospiClose: close,
-                postCount: 0, positiveRatio: nil, neutralRatio: nil, negativeRatio: nil,
+                postCount: 12, positiveRatio: nil, neutralRatio: nil, negativeRatio: nil,
                 dataSource: "테스트", keywords: nil, sources: nil, hourly: nil, components: nil
             ))
         }
@@ -470,6 +546,95 @@ final class IndicatorEngineTests: XCTestCase {
         let daily = IndicatorEngine.accuracies(in: values).first { $0.horizon == 1 }
         XCTAssertEqual(daily?.samples, 2)
         XCTAssertEqual(daily?.accuracy, 100)
+    }
+
+    func testAccuracyIgnoresSignalsFromDaysBelowTheSampleFloor() {
+        let calendar = Calendar(identifier: .gregorian)
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        func snapshot(day: Int, score: Double, close: Double, posts: Int) -> MarketSnapshot {
+            MarketSnapshot(record: ImportedRecord(
+                timestamp: calendar.date(byAdding: .day, value: day, to: base)!, humanRawScore: nil,
+                humanScore: score, confidence: nil, fearGreedScore: nil,
+                kospiOpen: close, kospiHigh: close, kospiLow: close, kospiClose: close,
+                postCount: posts, positiveRatio: nil, neutralRatio: nil, negativeRatio: nil,
+                dataSource: "테스트", keywords: nil, sources: nil, hourly: nil, components: nil
+            ))
+        }
+        // 표본 기준에 못 미친 첫날은 신호로 세지 않는다. 뒤의 두 날만 남는다.
+        let values = [snapshot(day: 0, score: 70, close: 100, posts: 2),
+                      snapshot(day: 1, score: 70, close: 110, posts: 12),
+                      snapshot(day: 2, score: 70, close: 120, posts: 12),
+                      snapshot(day: 3, score: 70, close: 130, posts: 12)]
+        let daily = IndicatorEngine.accuracies(in: values).first { $0.horizon == 1 }
+        XCTAssertEqual(daily?.samples, 2)
+    }
+
+    func testHumanDataStatusSeparatesSufficientLowSampleAndInsufficientDays() {
+        func status(posts: Int, sources: [SourceMetric]?) -> HumanDataStatus {
+            IndicatorEngine.humanDataStatus(for: MarketSnapshot(record: ImportedRecord(
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000), humanRawScore: nil,
+                humanScore: 50, confidence: nil, fearGreedScore: nil,
+                kospiOpen: nil, kospiHigh: nil, kospiLow: nil, kospiClose: nil,
+                postCount: posts, positiveRatio: nil, neutralRatio: nil, negativeRatio: nil,
+                dataSource: "테스트", keywords: nil, sources: sources, hourly: nil, components: nil
+            )))
+        }
+        let two = [SourceMetric(source: "가", score: 50, contribution: 50, count: 6),
+                   SourceMetric(source: "나", score: 50, contribution: 50, count: 6)]
+        XCTAssertEqual(status(posts: 12, sources: two), .sufficient)
+        XCTAssertEqual(status(posts: 7, sources: two), .lowSample(7))
+        XCTAssertEqual(status(posts: 3, sources: two), .insufficient(.fewPosts(3)))
+        XCTAssertEqual(status(posts: 12, sources: [two[0]]), .insufficient(.fewSources(1)))
+    }
+
+    func testHumanDataStatusKeepsImportedDaysWithoutSourceBreakdown() {
+        // 출처별 집계를 담지 않는 옛 가져오기 기록은 S = 0으로 들어온다. 출처
+        // 정보가 없다는 이유만으로 이미 저장된 점수를 지우지 않는다.
+        let snapshot = MarketSnapshot(record: ImportedRecord(
+            timestamp: Date(timeIntervalSince1970: 1_700_000_000), humanRawScore: nil,
+            humanScore: 50, confidence: nil, fearGreedScore: nil,
+            kospiOpen: nil, kospiHigh: nil, kospiLow: nil, kospiClose: nil,
+            postCount: 40, positiveRatio: nil, neutralRatio: nil, negativeRatio: nil,
+            dataSource: "테스트", keywords: nil, sources: nil, hourly: nil, components: nil
+        ))
+        XCTAssertEqual(IndicatorEngine.humanDataStatus(for: snapshot), .sufficient)
+        XCTAssertTrue(IndicatorEngine.humanDataStatus(for: snapshot).hasDisplayableScore)
+    }
+
+    func testMidnightRowWithoutPostsFallsBackToTheLastCalculatedDay() {
+        let calendar = Calendar(identifier: .gregorian)
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        func snapshot(day: Int, score: Double?, posts: Int) -> MarketSnapshot {
+            MarketSnapshot(record: ImportedRecord(
+                timestamp: calendar.date(byAdding: .day, value: day, to: base)!, humanRawScore: nil,
+                humanScore: score, confidence: nil, fearGreedScore: nil,
+                kospiOpen: nil, kospiHigh: nil, kospiLow: nil, kospiClose: nil,
+                postCount: posts, positiveRatio: nil, neutralRatio: nil, negativeRatio: nil,
+                dataSource: "테스트", keywords: nil, sources: nil, hourly: nil, components: nil
+            ))
+        }
+        // 자정이 갓 지난 오늘 행은 공포·탐욕 계산으로 먼저 생기고 게시물은 0건이다.
+        let yesterday = snapshot(day: 0, score: 62, posts: 40)
+        let midnight = snapshot(day: 1, score: nil, posts: 0)
+        let picked = IndicatorEngine.preferredHumanSnapshot(in: [midnight, yesterday])
+        XCTAssertEqual(picked?.dayKey, yesterday.dayKey)
+        XCTAssertNotNil(IndicatorEngine.humanDataNotice(in: [midnight, yesterday]))
+    }
+
+    func testNoticeDisappearsOnceTheNewestDayMeetsTheStandard() {
+        let calendar = Calendar(identifier: .gregorian)
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        func snapshot(day: Int, posts: Int) -> MarketSnapshot {
+            MarketSnapshot(record: ImportedRecord(
+                timestamp: calendar.date(byAdding: .day, value: day, to: base)!, humanRawScore: nil,
+                humanScore: 55, confidence: nil, fearGreedScore: nil,
+                kospiOpen: nil, kospiHigh: nil, kospiLow: nil, kospiClose: nil,
+                postCount: posts, positiveRatio: nil, neutralRatio: nil, negativeRatio: nil,
+                dataSource: "테스트", keywords: nil, sources: nil, hourly: nil, components: nil
+            ))
+        }
+        let values = [snapshot(day: 0, posts: 40), snapshot(day: 1, posts: 40)]
+        XCTAssertNil(IndicatorEngine.humanDataNotice(in: values))
     }
 
     func testImporterPreservesKospiOHLC() throws {
@@ -483,6 +648,22 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertEqual(record.kospiHigh, 3240.2)
         XCTAssertEqual(record.kospiLow, 3188.1)
         XCTAssertEqual(record.kospiClose, 3225.7)
+    }
+
+    func testImporterPreservesCurrentProvisionalStatusNames() throws {
+        let csv = """
+        date,fear_greed_score,status,data_source
+        2026-08-04,50.0,intraday_provisional,ECOS|KRX|토스증권
+        2026-08-05,51.0,provisional_close,ECOS|KRX|토스증권
+        """
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".csv")
+        try Data(csv.utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let records = try DataImporter().load(from: url).records
+
+        XCTAssertEqual(records.map(\.fearGreedStatus), [.intradayProvisional, .provisionalClose])
     }
 
     func testGPTCSVTemplateImportsCandlesAndComponents() throws {
@@ -559,13 +740,25 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertEqual(snapshot.kospiClose, 2_510)
     }
 
-    func testPreferredFearGreedUsesLatestFinalAndExcludesProvisional() {
+    func testPreferredFearGreedUsesNewerProvisionalBeforeOlderFinal() {
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         let official = makeSnapshot(date: base, fearGreed: 31, status: .final)
         let newerProvisional = makeSnapshot(date: base.addingTimeInterval(86_400), fearGreed: 31.7, status: .provisionalIntraday)
         let selected = IndicatorEngine.preferredFearGreedSnapshot(in: [newerProvisional, official])
-        XCTAssertEqual(selected?.fearGreedScore, 31)
-        XCTAssertEqual(selected?.fearGreedStatus, .final)
+        XCTAssertEqual(selected?.fearGreedScore, 31.7)
+        XCTAssertEqual(selected?.fearGreedStatus, .provisionalIntraday)
+    }
+
+    func testDisplayableFearGreedSeriesKeepsLatestProvisionalDay() {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let official = makeSnapshot(date: base, fearGreed: 31, status: .final)
+        let intraday = makeSnapshot(date: base.addingTimeInterval(86_400), fearGreed: 35, status: .intradayProvisional)
+        let close = makeSnapshot(date: base.addingTimeInterval(172_800), fearGreed: 36, status: .provisionalClose)
+
+        let series = IndicatorEngine.displayableFearGreedSnapshots(in: [close, official, intraday])
+
+        XCTAssertEqual(series.map(\.fearGreedStatus), [.final, .intradayProvisional, .provisionalClose])
+        XCTAssertEqual(series.last?.fearGreedScore, 36)
     }
 
     func testFinalFearGreedSeriesExcludesEveryNonFinalStatus() {

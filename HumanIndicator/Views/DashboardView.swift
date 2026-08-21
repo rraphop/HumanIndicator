@@ -30,8 +30,12 @@ private struct DashboardSeries {
     let hoverDates: [Date]
     let domain: ClosedRange<Date>
     let latest: MarketSnapshot?
+    /// 인간지표 계열은 기준을 채운 마지막 날을 따로 고른다. 자정이 지나 그날
+    /// 행만 먼저 생겨도 어제 값이 남는다.
+    let latestHuman: MarketSnapshot?
+    let latestHumanStatus: HumanDataStatus
+    let humanNotice: String?
     let latestFearGreed: MarketSnapshot?
-    let latestProvisionalFearGreed: MarketSnapshot?
     private let byDate: [Date: MarketSnapshot]
 
     init(_ snapshots: [MarketSnapshot]) {
@@ -41,7 +45,10 @@ private struct DashboardSeries {
             : snapshots.sorted { $0.timestamp < $1.timestamp }
         self.history = history
         self.humanPoints = history.compactMap { snapshot in
-            snapshot.humanScore.map { DashboardTrendPoint(date: snapshot.timestamp, value: $0) }
+            // 기준에 못 미친 날은 점도 찍지 않는다. 카드에서 감춘 값이 그래프에만
+            // 남으면 두 화면이 다른 말을 하게 된다.
+            guard IndicatorEngine.humanDataStatus(for: snapshot).hasDisplayableScore else { return nil }
+            return snapshot.humanScore.map { DashboardTrendPoint(date: snapshot.timestamp, value: $0) }
         }
         self.fearGreedPoints = history.compactMap { snapshot in
             snapshot.fearGreedScore.map { DashboardTrendPoint(date: snapshot.timestamp, value: $0) }
@@ -49,8 +56,11 @@ private struct DashboardSeries {
         self.hoverDates = history.map(\.timestamp)
         self.byDate = Dictionary(history.map { ($0.timestamp, $0) }, uniquingKeysWith: { _, later in later })
         self.latest = snapshots.first
+        let preferredHuman = IndicatorEngine.preferredHumanSnapshot(in: snapshots)
+        self.latestHuman = preferredHuman
+        self.latestHumanStatus = IndicatorEngine.humanDataStatus(for: preferredHuman)
+        self.humanNotice = IndicatorEngine.humanDataNotice(in: snapshots)
         self.latestFearGreed = IndicatorEngine.preferredFearGreedSnapshot(in: snapshots)
-        self.latestProvisionalFearGreed = IndicatorEngine.latestProvisionalFearGreedSnapshot(in: snapshots)
 
         guard let first = history.first?.timestamp, let last = history.last?.timestamp else {
             let now = Date.now
@@ -82,14 +92,27 @@ struct DashboardView: View {
     }
 
     private var latest: MarketSnapshot? { series.latest }
+    /// 인간지표 계열 카드는 기준을 채운 마지막 날을 본다. 자정이 지나 그날 행만
+    /// 먼저 생겨도 어제 값이 남아 있고, 오늘이 부족하다는 사실은 위 배너가 알린다.
+    private var latestHuman: MarketSnapshot? { series.latestHuman }
+    private var latestHumanStatus: HumanDataStatus { series.latestHumanStatus }
     private var latestFearGreed: MarketSnapshot? { series.latestFearGreed }
     private var combined: Double? {
         IndicatorEngine.combinedScore(
-            humanScore: latest?.humanScore,
+            humanScore: latestHuman?.humanScore,
             fearGreedScore: latestFearGreed?.fearGreedScore
         )
     }
     private var signal: SignalLevel? { combined.map(SignalLevel.from) }
+
+    /// 인간지표 카드가 어느 날짜의 값인지 밝힌다. 밝히지 않으면 마지막 계산일의
+    /// 값이 오늘 값처럼 읽힌다.
+    private var humanBasisCaption: String {
+        guard let latestHuman else { return "표본 기준을 채운 날이 아직 없음" }
+        let progress = IndicatorEngine.isDayInProgress(latestHuman.timestamp) ? "집계 중" : "마감"
+        guard let badge = latestHumanStatus.badge else { return "\(latestHuman.dayKey) 기준 · \(progress)" }
+        return "\(latestHuman.dayKey) 기준 · \(progress) · \(badge)"
+    }
 
     var body: some View {
         ScrollView {
@@ -98,17 +121,20 @@ struct DashboardView: View {
                 if let message = viewModel.statusMessage {
                     StatusBanner(message: message, isError: viewModel.statusIsError)
                 }
+                if let notice = series.humanNotice {
+                    NoticeBanner(message: notice, icon: "person.crop.circle.badge.questionmark")
+                }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 215), spacing: 14)], spacing: 14) {
                     MetricCard("인간지표 점수", icon: "person.3.fill") {
-                        ScoreValue(value: latest?.humanScore, suffix: "/100", color: latest?.humanScore.map { SignalLevel.from(score: $0).color } ?? .primary)
-                        Text("군중 심리를 뒤집은 역지표").font(.caption).foregroundStyle(.secondary)
+                        ScoreValue(value: latestHuman?.humanScore, suffix: "/100", color: latestHuman?.humanScore.map { SignalLevel.from(score: $0).color } ?? .primary)
+                        Text(humanBasisCaption).font(.caption).foregroundStyle(.secondary)
                     }
                     MetricCard("현재 신호", icon: "waveform.path.ecg") {
-                        if let humanScore = latest?.humanScore { SignalBadge(signal: SignalLevel.from(score: humanScore)) }
+                        if let humanScore = latestHuman?.humanScore { SignalBadge(signal: SignalLevel.from(score: humanScore)) }
                         else { Text("—").font(.title.bold()) }
                     }
                     MetricCard("분석 신뢰도", icon: "checkmark.shield.fill") {
-                        ScoreValue(value: IndicatorEngine.inferredConfidence(for: latest), suffix: "%")
+                        ScoreValue(value: IndicatorEngine.inferredConfidence(for: latestHuman), suffix: "%")
                         Text("표본·출처·최신성 기준").font(.caption).foregroundStyle(.secondary)
                     }
                     MetricCard("KOSPI 공포·탐욕", icon: "speedometer") {
@@ -121,24 +147,10 @@ struct DashboardView: View {
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(status == .final ? .green : .orange)
                             }
-                            if let timestamp = latestFearGreed?.timestamp {
-                                Text(timestamp.koreanTimestamp).font(.caption2).foregroundStyle(.secondary)
+                            if let latestFearGreed {
+                                Text(latestFearGreed.fearGreedReferenceAt.koreanTimestamp)
+                                    .font(.caption2).foregroundStyle(.secondary)
                             }
-                        }
-                        // 확정치가 아직 없는 오늘 값은 확정치를 밀어내지 않고
-                        // 그 아래에 단계 이름과 함께 붙는다.
-                        if let provisional = series.latestProvisionalFearGreed,
-                           let score = provisional.fearGreedScore,
-                           let status = provisional.fearGreedStatus {
-                            Divider().padding(.vertical, 1)
-                            HStack(spacing: 6) {
-                                Text(status.displayName)
-                                    .font(.caption2.weight(.semibold)).foregroundStyle(.orange)
-                                Text(score.formatted(.number.precision(.fractionLength(1))))
-                                    .font(.caption.weight(.bold)).monospacedDigit()
-                            }
-                            Text(provisional.timestamp.koreanTimestamp)
-                                .font(.caption2).foregroundStyle(.secondary)
                         }
                     }
                     MetricCard("종합 시장 신호", icon: "point.3.connected.trianglepath.dotted") {
@@ -147,7 +159,7 @@ struct DashboardView: View {
                         Text("인간 60% + 공포·탐욕 역점수 40%").font(.caption).foregroundStyle(.secondary)
                     }
                     MetricCard("분석한 게시물", icon: "text.bubble.fill") {
-                        Text(latest.map { $0.postCount.formatted() } ?? "—")
+                        Text(latestHuman.map { $0.postCount.formatted() } ?? "—")
                             .font(.system(size: 30, weight: .bold, design: .rounded)).monospacedDigit()
                         Text("원문·닉네임은 저장하지 않음").font(.caption).foregroundStyle(.secondary)
                     }
