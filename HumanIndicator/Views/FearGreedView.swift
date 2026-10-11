@@ -50,7 +50,12 @@ struct FearGreedView: View {
     /// Cheap stand-in for "the data changed", so the cache refreshes on a real
     /// update but not on every hover.
     private var historySignature: String {
-        "\(snapshots.count)|\(snapshots.last?.dayKey ?? "")|\(snapshots.last?.fearGreedScore ?? -1)"
+        let newest = snapshots.first
+        let stages = FearGreedStage.allCases.map { stage in
+            let snapshot = store.fearGreedStageSnapshots[stage]
+            return "\(stage.rawValue):\(snapshot?.dayKey ?? ""):\(snapshot?.fearGreedScore ?? -1):\(snapshot?.fearGreedCalculatedAt?.timeIntervalSince1970 ?? 0)"
+        }.joined(separator: "|")
+        return "\(store.snapshotRevision)|\(snapshots.count)|\(newest?.dayKey ?? "")|\(newest?.fearGreedStatus?.rawValue ?? "")|\(newest?.fearGreedScore ?? -1)|\(newest?.fearGreedCalculatedAt?.timeIntervalSince1970 ?? 0)|\(stages)"
     }
 
     /// The day the user clicked on the history chart, if it still exists.
@@ -74,7 +79,7 @@ struct FearGreedView: View {
             VStack(alignment: .leading, spacing: 18) {
                 header
                 if let message = viewModel.statusMessage {
-                    StatusBanner(message: message, isError: viewModel.statusIsError)
+                    StatusBanner(message: message, severity: viewModel.statusSeverity)
                 }
                 if let current, let score = current.fearGreedScore {
                     topCards(current, score: score)
@@ -94,18 +99,23 @@ struct FearGreedView: View {
             .padding(24)
         }
         .task(id: historySignature) {
-            historyCache = IndicatorEngine.finalFearGreedSnapshots(in: snapshots)
+            historyCache = IndicatorEngine.displayableFearGreedSnapshots(in: snapshots)
             let ordered = snapshots.sorted { $0.timestamp < $1.timestamp }
             overlayCache = MarketOverlaySeries(ordered.map { snapshot in
                 MarketOverlayPoint(date: snapshot.timestamp,
-                                   sentiment: snapshot.fearGreedStatus == .final ? snapshot.fearGreedScore : nil,
+                                   sentiment: snapshot.fearGreedStatus == nil ? nil : snapshot.fearGreedScore,
                                    kospiOpen: snapshot.kospiOpen, kospiHigh: snapshot.kospiHigh,
                                    kospiLow: snapshot.kospiLow, kospiClose: snapshot.kospiClose)
             })
-            var latestPerStage: [FearGreedStage: MarketSnapshot] = [:]
+            // 단계 보존 테이블을 먼저 사용한다. 과거 DB처럼 아직 별도 단계 행이
+            // 없는 경우에만 일별 스냅샷에서 채워 넣는다.
+            var latestPerStage = store.fearGreedStageSnapshots
             for snapshot in ordered where snapshot.fearGreedScore != nil {
                 guard let stage = snapshot.fearGreedStatus?.stage else { continue }
-                if let existing = latestPerStage[stage], existing.timestamp >= snapshot.timestamp { continue }
+                if let existing = latestPerStage[stage],
+                   existing.dayKey > snapshot.dayKey
+                    || (existing.dayKey == snapshot.dayKey
+                        && existing.fearGreedReferenceAt >= snapshot.fearGreedReferenceAt) { continue }
                 latestPerStage[stage] = snapshot
             }
             stageCache = latestPerStage
@@ -135,7 +145,7 @@ struct FearGreedView: View {
                     }
                     Button("지수계산", systemImage: "function") {
                         Task {
-                            await viewModel.calculateFearGreedIndex(
+                            await viewModel.calculateAll(
                                 force: forceRecalculation,
                                 useRawAPI: useRawAPI,
                                 rawAPIEndpoint: rawAPIEndpoint,
@@ -184,7 +194,7 @@ struct FearGreedView: View {
                 Text("색상 외 텍스트·아이콘 병기").font(.caption).foregroundStyle(.secondary)
             }
             MetricCard("마지막 갱신", icon: "clock.arrow.circlepath") {
-                Text(snapshot.timestamp.koreanTimestamp).font(.headline)
+                Text(snapshot.fearGreedReferenceAt.koreanTimestamp).font(.headline)
                 if let status = snapshot.fearGreedStatus {
                     Label(status.displayName, systemImage: status == .final ? "checkmark.seal.fill" : "clock.badge.exclamationmark")
                         .font(.caption.weight(.semibold))
@@ -238,7 +248,8 @@ struct FearGreedView: View {
                 Text(score, format: .number.precision(.fractionLength(1)))
                     .font(.system(size: 30, weight: .bold, design: .rounded))
                     .foregroundStyle(tint)
-                Text(latest.dayKey).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                Text(latest.fearGreedReferenceAt.koreanTimestamp)
+                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                 let coverage = Self.coverage(of: latest)
                 Text("완성도 \(Int(coverage.rounded()))%")
                     .font(.caption2)
@@ -538,7 +549,7 @@ struct FearGreedView: View {
         let isPinned = pinnedHistoryDate != nil
         HStack(spacing: 8) {
             Label(
-                "\(snapshot.dayKey) 기준\(isPinned ? "" : " · 최신 확정일")",
+                "\(snapshot.dayKey) 기준\(isPinned ? "" : " · 최신 표시일")",
                 systemImage: isPinned ? "pin.fill" : "clock.badge.checkmark"
             )
             .font(.subheadline.weight(.semibold))
@@ -697,7 +708,7 @@ struct FearGreedView: View {
                 LabeledContent("\(item.id) \(item.name)", value: item.sourceOrganization)
             }
             Divider()
-            LabeledContent("기준 시각", value: snapshot.timestamp.koreanTimestamp)
+            LabeledContent("기준 시각", value: snapshot.fearGreedReferenceAt.koreanTimestamp)
             LabeledContent("로컬 반영 시각", value: snapshot.importedAt.koreanTimestamp)
         }
     }

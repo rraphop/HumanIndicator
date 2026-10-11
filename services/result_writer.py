@@ -65,6 +65,11 @@ class ResultWriter:
                 continue
             if existing and existing.get("status") == "final" and not incoming["value"]:
                 continue
+            # 값이 없는 기록은 수집 실패 자리표시자다. 그것이 이미 들어온 실제
+            # 숫자를 지우면, 증권사 두 곳을 걸어 두었을 때 뒤에 도는 쪽이
+            # 실패하기만 해도 앞에서 받아 둔 값이 사라진다.
+            if existing and existing.get("value") and not incoming["value"]:
+                continue
             if existing != incoming:
                 by_key[key] = incoming
                 changed += 1

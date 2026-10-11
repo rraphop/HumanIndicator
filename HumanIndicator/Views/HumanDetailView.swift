@@ -62,6 +62,8 @@ private struct HumanDayCache {
 
 struct HumanDetailView: View {
     let snapshots: [MarketSnapshot]
+    @EnvironmentObject private var viewModel: AppViewModel
+    @EnvironmentObject private var store: SnapshotStore
     @State private var selectedTab: HumanDetailTab = .indicator
     @State private var hoveredTab: HumanDetailTab?
     /// 그래프에서 고른 날짜. 비어 있으면 최신일을 본다.
@@ -76,8 +78,9 @@ struct HumanDetailView: View {
     @State private var dayCache: HumanDayCache?
     @State private var overlayCache = MarketOverlaySeries([])
 
+    /// 대시보드와 같은 판정을 쓴다. 표본 기준을 채운 마지막 날이 기본값이다.
     private var latest: MarketSnapshot? {
-        snapshots.first { $0.humanScore != nil || $0.humanRawScore != nil }
+        IndicatorEngine.preferredHumanSnapshot(in: snapshots)
     }
     private var accuracies: [AccuracyMetric] { IndicatorEngine.accuracies(in: snapshots) }
 
@@ -88,7 +91,7 @@ struct HumanDetailView: View {
     }
 
     private var snapshotSignature: String {
-        "\(snapshots.count)|\(pinnedDate?.timeIntervalSince1970 ?? -1)"
+        "\(store.snapshotRevision)|\(pinnedDate?.timeIntervalSince1970 ?? -1)"
     }
 
     var body: some View {
@@ -106,7 +109,13 @@ struct HumanDetailView: View {
                 }
             } else {
                 ScrollView {
-                    EmptyDataView(title: "인간지표 데이터가 없습니다", message: "게시물 파일 또는 집계 파일을 데이터 관리에서 가져오세요.")
+                    VStack(spacing: 16) {
+                        EmptyDataView(
+                            title: "인간지표 데이터가 없습니다",
+                            message: "표본 기준(하루 게시물 \(HumanDataPolicy.minimumPostCount)건·출처 \(HumanDataPolicy.minimumSourceCount)곳)을 채운 날이 아직 없습니다. ‘지표계산’으로 공개 웹 자료를 모으거나, 게시물 파일 또는 집계 파일을 데이터 관리에서 가져오세요."
+                        )
+                        calculateButton
+                    }
                         .padding(24)
                 }
             }
@@ -116,10 +125,32 @@ struct HumanDetailView: View {
             if let snapshot = displayed { dayCache = HumanDayCache(snapshot) }
             overlayCache = MarketOverlaySeries(
                 snapshots.sorted { $0.timestamp < $1.timestamp }.map { snapshot in
-                    MarketOverlayPoint(date: snapshot.timestamp, sentiment: snapshot.humanScore,
-                                       kospiOpen: snapshot.kospiOpen, kospiHigh: snapshot.kospiHigh,
-                                       kospiLow: snapshot.kospiLow, kospiClose: snapshot.kospiClose)
+                    // KOSPI 봉은 그대로 두고, 표본 기준에 못 미친 날의 인간지표만 비운다.
+                    let sentiment = IndicatorEngine.humanDataStatus(for: snapshot).hasDisplayableScore
+                        ? snapshot.humanScore
+                        : nil
+                    return MarketOverlayPoint(date: snapshot.timestamp, sentiment: sentiment,
+                                              kospiOpen: snapshot.kospiOpen, kospiHigh: snapshot.kospiHigh,
+                                              kospiLow: snapshot.kospiLow, kospiClose: snapshot.kospiClose)
                 })
+        }
+    }
+
+    /// 인간지표만 다시 계산한다.
+    ///
+    /// 종합 대시보드의 자동계산은 공포·탐욕까지 함께 돌려 몇 분이 걸린다.
+    /// 이 화면에서는 뉴스 수집과 감정 집계만 필요하므로 그쪽만 실행한다.
+    private var calculateButton: some View {
+        HStack(spacing: 10) {
+            if viewModel.isWorking, !viewModel.isCalculatingFGI {
+                ProgressView().controlSize(.small)
+            }
+            Button("지표계산", systemImage: "function") {
+                Task { await viewModel.refreshFromPublicWeb(into: store) }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(viewModel.isWorking || viewModel.isCalculatingFGI)
+            .help("공개 웹 자료를 모아 인간지표만 다시 계산합니다. 공포·탐욕 지수는 건드리지 않습니다.")
         }
     }
 
@@ -131,7 +162,10 @@ struct HumanDetailView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            SignalBadge(signal: SignalLevel.from(score: snapshot.humanScore ?? 50))
+            VStack(alignment: .trailing, spacing: 8) {
+                calculateButton
+                SignalBadge(signal: SignalLevel.from(score: snapshot.humanScore ?? 50))
+            }
         }
         .padding(.horizontal, 24)
         .padding(.top, 24)
@@ -205,8 +239,9 @@ struct HumanDetailView: View {
     @ViewBuilder
     private func selectedDateBanner(_ snapshot: MarketSnapshot) -> some View {
         let isPinned = pinnedDate != nil
+        let status = IndicatorEngine.humanDataStatus(for: snapshot)
         HStack(spacing: 8) {
-            Label("\(snapshot.dayKey) 기준\(isPinned ? "" : " · 최신일")",
+            Label("\(snapshot.dayKey) 기준\(isPinned ? "" : " · 마지막 계산일")",
                   systemImage: isPinned ? "pin.fill" : "clock.badge.checkmark")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(isPinned ? Color.teal : Color.secondary)
@@ -217,6 +252,13 @@ struct HumanDetailView: View {
             }
             Text("게시물 \(snapshot.postCount.formatted())건")
                 .font(.caption).foregroundStyle(.secondary)
+            if let badge = status.badge {
+                Text(badge)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(.orange.opacity(0.13), in: Capsule())
+            }
             Spacer()
             if isPinned {
                 Button("최신으로", systemImage: "arrow.uturn.right") { pinnedDate = nil }
@@ -339,6 +381,10 @@ struct HumanDetailView: View {
         switch selectedTab {
         case .indicator:
             VStack(alignment: .leading, spacing: 18) {
+                // 고른 날짜를 보고 있을 때는 그 날짜가 기준이므로 알리지 않는다.
+                if pinnedDate == nil, let notice = IndicatorEngine.humanDataNotice(in: snapshots) {
+                    NoticeBanner(message: notice, icon: "person.crop.circle.badge.questionmark")
+                }
                 selectedDateBanner(snapshot)
                 overview(snapshot)
                 accuracySection

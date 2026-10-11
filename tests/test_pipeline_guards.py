@@ -27,8 +27,11 @@ from scripts.run_kospi_fgi import (
     prune_stale_progress_files,
     run_bootstrap,
     run_catch_up,
+    run_today_provisional,
     select_target_date,
+    today_provisional_request,
 )
+from collectors.toss_collector import TossBrokerageCollector
 
 
 class StartupTests(unittest.TestCase):
@@ -57,6 +60,35 @@ class StartupTests(unittest.TestCase):
 
 
 class PipelineGuardTests(unittest.TestCase):
+    def test_ordinary_run_switches_brokerage_collector_to_intraday_status(self) -> None:
+        """일반 실행 뒤 붙는 오늘 단계도 현재가를 장중 원자료로 기록해야 한다."""
+
+        target = date(2026, 8, 10)
+        brokerage = TossBrokerageCollector(object())
+
+        class Pipeline:
+            collectors = {"toss_brokerage": brokerage}
+
+            def run(self, day, **kwargs):
+                self.seen_intraday = brokerage.intraday
+                return PipelineOutcome(day, "intraday_provisional", 1, None, (), ())
+
+        class Writer:
+            @staticmethod
+            def final_result_dates():
+                return set()
+
+        pipeline = Pipeline()
+        result = run_today_provisional(
+            pipeline, Writer(), (target, True),
+            datetime(2026, 8, 10, 13, 0, tzinfo=SEOUL),
+            progress=run_module.ProgressReporter(None),
+        )
+
+        self.assertTrue(pipeline.seen_intraday)
+        self.assertEqual(brokerage.status, "provisional_intraday")
+        self.assertEqual(result["status"], "intraday_provisional")
+
     def test_template_wide_csv_imports_and_does_not_require_unused_kospi200(self) -> None:
         target = date(2026, 8, 4)
         retrieved = datetime(2026, 8, 5, 19, 0, tzinfo=SEOUL)
@@ -365,6 +397,45 @@ class PipelineGuardTests(unittest.TestCase):
         self.assertEqual(validation.status, "manual_review")
         self.assertFalse(validation.advisory_issues)
 
+    def _gap_validation(self, *, intraday: bool):
+        """옵션 거래대금 하나가 빠진 날의 검증 결과."""
+
+        target, previous = date(2026, 7, 31), date(2026, 7, 30)
+        calendar = TradingCalendar(trading_dates={target, previous})
+        now = (
+            datetime(2026, 7, 31, 11, 0, tzinfo=SEOUL) if intraday
+            else datetime(2026, 7, 31, 19, 0, tzinfo=SEOUL)
+        )
+        records = [
+            record for record in synthetic_history(target)
+            if record.date == target and record.field != "call_option_value"
+        ]
+        previous_records = [
+            record for record in synthetic_history(previous) if record.date == previous
+        ]
+        return RawDataValidator().validate(
+            records,
+            target_date=target,
+            now=now,
+            calendar=calendar,
+            previous_records=previous_records,
+            intraday=intraday,
+        )
+
+    def test_intraday_gap_is_reported_as_not_yet_published(self) -> None:
+        validation = self._gap_validation(intraday=True)
+        issue = next(i for i in validation.issues if i.field == "call_option_value")
+        self.assertEqual(
+            issue.message,
+            "KRX가 아직 공개하지 않은 항목입니다.",
+            "장중 결측을 수집 실패처럼 적으면 정상 실행이 고장으로 읽힙니다.",
+        )
+
+    def test_gap_after_the_close_is_still_reported_as_missing_raw_data(self) -> None:
+        validation = self._gap_validation(intraday=False)
+        issue = next(i for i in validation.issues if i.field == "call_option_value")
+        self.assertEqual(issue.message, "필수 원자료가 없습니다.")
+
     def test_complete_stored_raw_is_reused_instead_of_refetched(self) -> None:
         target = date(2026, 8, 4)
         history = synthetic_history(target)
@@ -554,6 +625,240 @@ class PipelineGuardTests(unittest.TestCase):
         self.assertTrue(all(options["force"] for _, options in pipeline.calls))
         self.assertIn(holiday, calendar.holidays)
 
+    def test_catch_up_promotes_newer_today_provisional_to_top_level_result(self) -> None:
+        latest_final = date(2026, 8, 7)
+        today = date(2026, 8, 10)
+        now = datetime(2026, 8, 10, 21, 27, tzinfo=SEOUL)
+
+        class Writer:
+            @staticmethod
+            def final_result_dates():
+                return {latest_final}
+
+        class Pipeline:
+            collectors = {}
+
+            @staticmethod
+            def run(day, **kwargs):
+                return PipelineOutcome(day, "provisional_close", 5, None, (), ())
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            exit_code = run_catch_up(
+                Pipeline(), Writer(), TradingCalendar(trading_dates={latest_final}),
+                latest_final, now, provisional_today=(today, False),
+            )
+
+        payload = json.loads(output.getvalue())
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(payload["date"], today.isoformat())
+        self.assertEqual(payload["status"], "provisional_close")
+        self.assertEqual(payload["attempt"], 5)
+        self.assertEqual(payload["previous_date"], latest_final.isoformat())
+        self.assertEqual(payload["previous_status"], "already_final")
+
+    def test_catch_up_reports_why_today_has_no_provisional_value(self) -> None:
+        """오늘 잠정치가 막히면 그 이유가 최상위로 올라와야 한다.
+
+        어제 확정값은 이미 있으므로 확정 경로는 할 일이 없다고 끝난다. 그때
+        오늘 단계의 실패를 payload 안쪽에만 넣어 두면, 앱은 최상위 status만
+        읽어 "어제 확정값을 그대로 씁니다"라고만 적는다 -- 자료원이 거부당해
+        오늘 값이 없는 날과, 오늘 계산할 것이 없던 날이 구분되지 않는다.
+        """
+
+        latest_final = date(2026, 8, 20)
+        today = date(2026, 8, 21)
+        now = datetime(2026, 8, 21, 15, 9, tzinfo=SEOUL)
+        rejection = {
+            "code": "collector_api_authorization_required",
+            "collector": "toss_brokerage",
+            "message": "토스증권이 접근을 거부했습니다(HTTP 403).",
+            "details": {"http_status": 403, "server_reason": "IP address not allowed"},
+        }
+
+        class Writer:
+            @staticmethod
+            def final_result_dates():
+                return {latest_final}
+
+        class Pipeline:
+            collectors = {}
+
+            @staticmethod
+            def run(day, **kwargs):
+                return PipelineOutcome(day, "calculation_blocked", 2, None, (rejection,), ())
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            exit_code = run_catch_up(
+                Pipeline(), Writer(), TradingCalendar(trading_dates={latest_final}),
+                latest_final, now, provisional_today=(today, True),
+            )
+
+        payload = json.loads(output.getvalue())
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(payload["date"], today.isoformat())
+        self.assertEqual(payload["status"], "calculation_blocked")
+        self.assertEqual(payload["result"], None)
+        self.assertEqual(payload["failures"], [rejection])
+        self.assertEqual(payload["previous_date"], latest_final.isoformat())
+        self.assertEqual(payload["previous_status"], "already_final")
+
+    def test_catch_up_gives_a_reason_even_when_the_stage_only_raised(self) -> None:
+        """예외 한 줄로 끝난 단계도 이유 없는 상태 이름만 남기면 안 된다."""
+
+        latest_final = date(2026, 8, 20)
+        today = date(2026, 8, 21)
+        now = datetime(2026, 8, 21, 15, 9, tzinfo=SEOUL)
+
+        class Writer:
+            @staticmethod
+            def final_result_dates():
+                return {latest_final}
+
+        class Pipeline:
+            collectors = {}
+
+            @staticmethod
+            def run(day, **kwargs):
+                raise RuntimeError("작업은 이미 최대 3회 실행되었습니다.")
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            exit_code = run_catch_up(
+                Pipeline(), Writer(), TradingCalendar(trading_dates={latest_final}),
+                latest_final, now, provisional_today=(today, False),
+            )
+
+        payload = json.loads(output.getvalue())
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(payload["status"], "blocked")
+        self.assertEqual(len(payload["failures"]), 1)
+        self.assertIn("최대 3회", payload["failures"][0]["message"])
+
+    def test_catch_up_stays_quiet_when_today_is_already_final(self) -> None:
+        """오늘이 이미 확정된 날에는 잠정치를 못 만들었다고 말할 일이 없다."""
+
+        today = date(2026, 8, 21)
+        now = datetime(2026, 8, 21, 19, 0, tzinfo=SEOUL)
+
+        class Writer:
+            @staticmethod
+            def final_result_dates():
+                return {today}
+
+        class Pipeline:
+            collectors = {}
+
+            @staticmethod
+            def run(day, **kwargs):
+                raise AssertionError("확정된 날에는 잠정치 단계를 돌리면 안 됩니다.")
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            exit_code = run_catch_up(
+                Pipeline(), Writer(), TradingCalendar(trading_dates={today}),
+                today, now, provisional_today=(today, False),
+            )
+
+        payload = json.loads(output.getvalue())
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(payload["status"], "already_final")
+        self.assertEqual(payload["date"], today.isoformat())
+
+    def test_unpublished_latest_session_is_a_notice_not_a_failure(self) -> None:
+        """KRX가 최신 세션을 아직 안 실은 것은 고장이 아니라 일정이다.
+
+        그 날은 이미 증권사 자료로 만든 잠정치로 서 있고, 공개되는 대로 확정치가
+        된다. 이것을 수집 실패로 내보내는 바람에, 아무 문제 없는 날마다 앱에
+        붉은 "수집 중단" 경고가 떴다 -- 정작 그 날 값은 이미 계산돼 있는데도.
+        """
+
+        last_final = date(2026, 8, 20)
+        pending_day = date(2026, 8, 21)
+        now = datetime(2026, 8, 22, 0, 58, tzinfo=SEOUL)
+
+        class PendingResult:
+            status = "provisional_close"
+
+            @staticmethod
+            def as_dict():
+                return {"date": pending_day.isoformat(), "fear_greed_score": 53.7, "status": "provisional_close"}
+
+        class Writer:
+            @staticmethod
+            def final_result_dates():
+                return {last_final}
+
+            @staticmethod
+            def load_result(day):
+                return PendingResult() if day == pending_day else None
+
+        class IndexCollector:
+            @staticmethod
+            def collect(day, retrieved_at=None):
+                raise CollectorError("stale_source", "KRX Open API에 아직 없습니다.", source="KRX Open API")
+
+        class Pipeline:
+            collectors = {"krx_index": IndexCollector()}
+
+            def __init__(self):
+                self.progress_callback = None
+
+            @staticmethod
+            def run(day, **kwargs):
+                raise AssertionError("공개되지 않은 세션을 다시 계산하려 들면 안 됩니다.")
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            exit_code = run_catch_up(
+                Pipeline(), Writer(), TradingCalendar(trading_dates={last_final}),
+                pending_day, now,
+            )
+
+        payload = json.loads(output.getvalue())
+        self.assertEqual(exit_code, 0, "기다림은 실패가 아니므로 실패 종료코드를 내면 안 됩니다.")
+        self.assertEqual(payload["status"], "awaiting_krx_publication")
+        self.assertEqual(payload["date"], pending_day.isoformat())
+        self.assertEqual(payload["failures"], [])
+        self.assertEqual(payload["pending_status"], "provisional_close")
+        self.assertEqual(payload["result"]["fear_greed_score"], 53.7)
+
+    def test_a_real_frontier_failure_still_blocks(self) -> None:
+        """미공개가 아닌 이유로 막히면 그대로 실패로 알린다."""
+
+        last_final = date(2026, 8, 20)
+        target = date(2026, 8, 21)
+        now = datetime(2026, 8, 22, 0, 58, tzinfo=SEOUL)
+
+        class Writer:
+            @staticmethod
+            def final_result_dates():
+                return {last_final}
+
+        class IndexCollector:
+            @staticmethod
+            def collect(day, retrieved_at=None):
+                raise CollectorError("collector_network_error", "연결 실패", source="KRX Open API")
+
+        class Pipeline:
+            collectors = {"krx_index": IndexCollector()}
+
+            def __init__(self):
+                self.progress_callback = None
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            exit_code = run_catch_up(
+                Pipeline(), Writer(), TradingCalendar(trading_dates={last_final}),
+                target, now,
+            )
+
+        payload = json.loads(output.getvalue())
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(payload["status"], "catchup_blocked")
+        self.assertEqual(payload["failures"][0]["code"], "collector_network_error")
+
     def test_catch_up_does_not_silently_skip_unpublished_latest_day(self) -> None:
         last = date(2026, 8, 5)
         target = date(2026, 8, 6)
@@ -644,6 +949,30 @@ class PipelineGuardTests(unittest.TestCase):
             self.assertEqual(loaded[0].value, Decimal("100"))
             self.assertEqual(loaded[0].status, "final")
 
+    def test_a_second_brokerage_failing_does_not_erase_the_first_ones_value(self) -> None:
+        """값 없는 실패 자리표시자가 이미 받아 둔 잠정치를 지우면 안 된다."""
+
+        target = date(2026, 8, 4)
+        provisional = CollectorRecord(
+            target, "advances", Decimal("480"), "토스증권", "dataset",
+            datetime(2026, 8, 4, 15, 50, tzinfo=SEOUL), status="provisional_close",
+        )
+        failure = CollectorRecord(
+            target, "advances", None, "나무증권", "", datetime(2026, 8, 4, 15, 51, tzinfo=SEOUL),
+            status="collector_network_error",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            writer = ResultWriter(Path(directory))
+            # 한 배치 안에서도, 배치를 나눠 써도 결과가 같아야 한다.
+            writer.upsert_raw([provisional, failure])
+            loaded = writer.load_raw_records()
+            self.assertEqual(loaded[0].value, Decimal("480"))
+            self.assertEqual(loaded[0].status, "provisional_close")
+
+            writer.upsert_raw([failure])
+            loaded = writer.load_raw_records()
+            self.assertEqual(loaded[0].value, Decimal("480"))
+
     def test_missing_required_value_never_validates(self) -> None:
         records = synthetic_history()
         target = records[-1].date
@@ -722,6 +1051,32 @@ class PipelineGuardTests(unittest.TestCase):
         issues = [issue for issue in validation.issues if issue.field == "call_option_value"]
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].status, "collector_auth_required")
+
+
+class TodayProvisionalScheduleTests(unittest.TestCase):
+    """오늘 잠정치는 개장해야 비로소 계산할 대상이 된다.
+
+    자정을 넘긴 00:49에 돌린 계산이 오늘을 장중 잠정치 대상으로 잡아 개장 전
+    증권사를 두드렸고, 그 연결 실패가 붉은 "자동 원자료 수집 중단"으로 올라왔다.
+    """
+
+    class Pipeline:
+        collectors = {"toss_brokerage": object()}
+
+    def test_no_request_before_session_opens(self) -> None:
+        today = date(2026, 10, 2)
+        calendar = TradingCalendar(trading_dates={today})
+        for hour, minute in ((0, 49), (8, 59)):
+            now = datetime(2026, 10, 2, hour, minute, tzinfo=SEOUL)
+            self.assertIsNone(today_provisional_request(now, calendar, self.Pipeline()))
+
+    def test_intraday_then_close_after_session_opens(self) -> None:
+        today = date(2026, 10, 2)
+        calendar = TradingCalendar(trading_dates={today})
+        opened = datetime(2026, 10, 2, 9, 0, tzinfo=SEOUL)
+        closed = datetime(2026, 10, 2, 15, 40, tzinfo=SEOUL)
+        self.assertEqual(today_provisional_request(opened, calendar, self.Pipeline()), (today, True))
+        self.assertEqual(today_provisional_request(closed, calendar, self.Pipeline()), (today, False))
 
 
 if __name__ == "__main__":

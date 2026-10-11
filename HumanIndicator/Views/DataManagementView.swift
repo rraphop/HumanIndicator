@@ -12,6 +12,9 @@ private final class DataManagementState: ObservableObject {
     @Published var brokerageClientID = ""
     @Published var brokerageClientSecret = ""
     @Published var hasStoredBrokerageCredential = false
+    /// 자격증명이 저장되어 있는 증권사들. 등록된 곳은 모두 계산에 참여하므로
+    /// 지금 고른 곳만이 아니라 전체를 보여 준다.
+    @Published var registeredBrokerages: [BrokerageProvider] = []
 }
 
 private struct BrokerageSection: View {
@@ -40,14 +43,14 @@ private struct BrokerageSection: View {
                     .frame(maxWidth: 280, alignment: .leading)
                 }
                 GridRow {
-                    Text("클라이언트 ID").gridColumnAlignment(.trailing)
+                    Text(provider.identifierLabel).gridColumnAlignment(.trailing)
                     TextField(provider.credentialPrompt, text: $state.brokerageClientID)
                         .textFieldStyle(.roundedBorder)
                         .disabled(!provider.isAvailable)
                 }
                 GridRow {
-                    Text("시크릿").gridColumnAlignment(.trailing)
-                    SecureField("발급받은 시크릿", text: $state.brokerageClientSecret)
+                    Text(provider.secretLabel).gridColumnAlignment(.trailing)
+                    SecureField(provider.secretPrompt, text: $state.brokerageClientSecret)
                         .textFieldStyle(.roundedBorder)
                         .disabled(!provider.isAvailable)
                 }
@@ -58,6 +61,11 @@ private struct BrokerageSection: View {
                     if onSave(provider, state.brokerageClientID, state.brokerageClientSecret) {
                         state.hasStoredBrokerageCredential =
                             !state.brokerageClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        // 방금 저장·삭제한 결과가 아래 '등록된 자료원' 줄에 바로 보이게 한다.
+                        state.registeredBrokerages = BrokerageProvider.allCases.filter { candidate in
+                            candidate.isAvailable
+                                && !(KeychainStore.read(account: candidate.keychainAccount) ?? "").isEmpty
+                        }
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -70,8 +78,19 @@ private struct BrokerageSection: View {
             }
 
             if provider.isAvailable {
-                Text("자격증명은 macOS Keychain에만 보관되며, 계산할 때 자식 프로세스 환경으로만 전달됩니다. 증권사 자료로는 S1·S2·S3만 채울 수 있고 S4 옵션과 S5 VKOSPI는 제공되지 않아 전 거래일 점수를 승계합니다. 따라서 완성도는 71.4%(LOW)가 되며, 확정치는 KRX 원자료가 공개된 뒤 다시 계산됩니다.")
-                    .font(.callout).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("\(provider.displayName)로 채울 수 있는 항목: \(provider.coverageSummary). S4 옵션과 S5 VKOSPI는 어느 증권사도 제공하지 않아 전 거래일 점수를 승계합니다.")
+                    if !provider.suppliesIndex {
+                        Label("\(provider.displayName) API에는 지수 시세 창구가 없습니다(국내 시세가 모두 상장 종목 단위). 지수를 주는 증권사를 함께 등록하지 않으면 S1과 S5가 함께 비어 잠정치가 만들어지지 않습니다.",
+                              systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
+                    if !state.registeredBrokerages.isEmpty {
+                        Text("등록된 자료원: \(state.registeredBrokerages.map(\.displayName).joined(separator: " · ")). 등록된 곳은 모두 수집에 참여하고, 같은 항목이 겹치면 위에서 고른 곳의 값이 남습니다.")
+                    }
+                    Text("자격증명은 macOS Keychain에만 보관되며, 계산할 때 자식 프로세스 환경으로만 전달됩니다. 지수까지 채워지면 완성도는 71.4%(LOW)가 되며, 확정치는 KRX 원자료가 공개된 뒤 다시 계산됩니다.")
+                }
+                .font(.callout).foregroundStyle(.secondary)
             } else {
                 Label("\(provider.displayName)는 아직 연동되지 않았습니다. API가 공개되면 이 자리에서 선택해 사용할 수 있습니다.",
                       systemImage: "clock.badge.questionmark")
@@ -164,11 +183,18 @@ struct DataManagementView: View {
                     }
                     if !viewModel.fgiFailedItems.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("수집 실패 항목").font(.callout.weight(.semibold)).foregroundStyle(.red)
+                            Text(viewModel.fgiFailedItemsTitle)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(viewModel.fgiFailedItemsAreAdvisory ? Color.orange : Color.red)
                             ForEach(viewModel.fgiFailedItems.prefix(6), id: \.self) { Text("• \($0)").font(.caption).foregroundStyle(.secondary) }
+                            // 잘린 자리를 말없이 비워 두면 목록이 여섯 건짜리로 읽힌다.
+                            if viewModel.fgiFailedItems.count > 6 {
+                                Text("… 외 \(viewModel.fgiFailedItems.count - 6)건")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
-                    Text("당일 18:05 이전에는 최근 완료 거래일을 선택합니다. 원자료가 하나라도 부족하면 final과 그래프를 만들지 않으며 기존 final은 보호합니다.")
+                    Text("장중과 장 종료 직후에는 증권사 보조 자료원으로 잠정치를 만들고 그래프도 갱신합니다. KRX 확정자료가 올라오는 18:05 KST 이후 다시 계산하면 확정치로 대체되며, 잠정치가 기존 확정값을 덮어쓰지는 않습니다.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
 
@@ -340,7 +366,7 @@ struct DataManagementView: View {
                 }
 
                 if let message = viewModel.statusMessage {
-                    StatusBanner(message: message, isError: viewModel.statusIsError)
+                    StatusBanner(message: message, severity: viewModel.statusSeverity)
                 }
 
                 SectionCard("개인정보와 저장 정책") {
@@ -401,6 +427,9 @@ struct DataManagementView: View {
         state.brokerageClientID = parts.count == 2 ? String(parts[0]) : stored
         state.brokerageClientSecret = parts.count == 2 ? String(parts[1]) : ""
         state.hasStoredBrokerageCredential = !stored.isEmpty
+        state.registeredBrokerages = BrokerageProvider.allCases.filter { candidate in
+            candidate.isAvailable && !(KeychainStore.read(account: candidate.keychainAccount) ?? "").isEmpty
+        }
     }
 
     @ViewBuilder

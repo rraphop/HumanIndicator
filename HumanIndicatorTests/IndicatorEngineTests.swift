@@ -1,8 +1,127 @@
 import XCTest
+import SwiftUI
+import AppKit
 import SQLite3
 @testable import HumanIndicator
 
 final class IndicatorEngineTests: XCTestCase {
+    @MainActor
+    func testDashboardRendersElevenYearsWithTrailingSpace() throws {
+        let first = Date(timeIntervalSince1970: 1_430_000_000)
+        let snapshots = (0..<4018).reversed().map { index in
+            var record = reviewRecord(score: 50 + sin(Double(index) * 0.2) * 25)
+            record.timestamp = first.addingTimeInterval(Double(index) * 86_400)
+            return MarketSnapshot(record: record)
+        }
+        let content = DashboardTrendChart(series: DashboardSeries(snapshots))
+            .padding(24)
+            .frame(width: 1200, height: 360)
+            .background(Color.white)
+            .environment(\.colorScheme, .light)
+        let hosting = NSHostingView(rootView: content)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 360),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+        XCTAssertGreaterThanOrEqual(bitmap.pixelsWide, 1200)
+        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.png")
+        attachment.name = "Dashboard with eleven years of history"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        try data.write(to: URL(fileURLWithPath: "/private/tmp/market-dashboard-review.png"))
+    }
+
+
+    func testChartWindowKeepsRenderingBoundedForElevenYears() {
+        let first = Date(timeIntervalSince1970: 1_600_000_000)
+        let dates = (0..<4018).map { first.addingTimeInterval(Double($0) * 86_400) }
+        for offset in [0, 1000, 3985] {
+            let range = dates[offset]...dates[min(offset + 32, dates.count - 1)]
+            let visible = ChartDateWindow.slice(dates, key: \.self, in: range, neighbors: 2)
+            XCTAssertLessThanOrEqual(visible.count, 37)
+            XCTAssertTrue(visible.contains(range.lowerBound))
+            XCTAssertTrue(visible.contains(range.upperBound))
+        }
+        XCTAssertTrue(ChartDateWindow.slice([Date](), key: \.self, in: first...first).isEmpty)
+        XCTAssertEqual(Array(ChartDateWindow.slice(dates, key: \.self, in: dates[5]...dates[5])), [dates[5]])
+    }
+
+    func testImporterRejectsNormalizedDuplicateColumnsWithoutCrashing() {
+        let data = Data(#"{"date":"2026-09-10","human_score":50,"Human_Score":70}"#.utf8)
+        XCTAssertThrowsError(try DataImporter().parseRemoteJSON(data)) { error in
+            guard case DataImportError.duplicateColumn = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    private func reviewRecord(score: Double = 50) -> ImportedRecord {
+        ImportedRecord(timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+                       humanRawScore: nil, humanScore: nil, confidence: nil, fearGreedScore: score,
+                       kospiOpen: nil, kospiHigh: nil, kospiLow: nil, kospiClose: nil,
+                       postCount: nil, positiveRatio: nil, neutralRatio: nil, negativeRatio: nil,
+                       dataSource: "회귀 테스트", keywords: nil, sources: nil, hourly: nil,
+                       components: [ComponentMetric(name: "S1", score: score)], fearGreedStatus: .final)
+    }
+
+    func testFinalComponentsSurviveProvisionalUpdate() {
+        let snapshot = MarketSnapshot(record: reviewRecord(score: 55))
+        var provisional = reviewRecord(score: 20)
+        provisional.fearGreedStatus = .intradayProvisional
+        snapshot.merge(provisional)
+        XCTAssertEqual(snapshot.fearGreedScore, 55)
+        XCTAssertEqual(snapshot.components.first?.score, 55)
+    }
+
+    @MainActor
+    func testStoreRollbackDoesNotMutatePublishedSnapshots() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".sqlite3")
+        defer { for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) } }
+        let store = SnapshotStore(databasePath: url.path)
+        try store.upsert([reviewRecord(score: 55)])
+        let original = try XCTUnwrap(store.snapshots.first)
+        let revision = store.snapshotRevision
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "CREATE TRIGGER reject_update BEFORE INSERT ON market_snapshots BEGIN SELECT RAISE(ABORT, 'test failure'); END", nil, nil, nil), SQLITE_OK)
+        XCTAssertThrowsError(try store.upsert([reviewRecord(score: 20)]))
+        XCTAssertEqual(original.fearGreedScore, 55)
+        XCTAssertEqual(store.snapshots.first?.fearGreedScore, 55)
+        XCTAssertEqual(store.snapshotRevision, revision)
+        store.reloadFromExternalUpdate()
+        XCTAssertEqual(store.snapshots.first?.fearGreedScore, 55)
+        XCTAssertEqual(store.snapshotRevision, revision)
+    }
+
+    @MainActor
+    func testStoreMergePreservesExternalUpdateAndPublishesSameDayChanges() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".sqlite3")
+        defer { for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) } }
+        let store = SnapshotStore(databasePath: url.path)
+        try store.upsert([reviewRecord(score: 55)])
+        let original = try XCTUnwrap(store.snapshots.first)
+        let revision = store.snapshotRevision
+        let external = SnapshotStore(databasePath: url.path)
+        try external.upsert([reviewRecord(score: 80)])
+        var humanUpdate = reviewRecord()
+        humanUpdate.fearGreedScore = nil
+        humanUpdate.fearGreedStatus = nil
+        humanUpdate.components = nil
+        humanUpdate.humanScore = 65
+        try store.upsert([humanUpdate])
+        XCTAssertEqual(store.snapshots.first?.fearGreedScore, 80)
+        XCTAssertEqual(store.snapshots.first?.components.first?.score, 80)
+        XCTAssertEqual(store.snapshots.first?.humanScore, 65)
+        XCTAssertEqual(original.fearGreedScore, 55)
+        XCTAssertGreaterThan(store.snapshotRevision, revision)
+    }
+
+
     func testBundledAutomaticScheduleUsesTheReleaseAppAndExpectedTimes() throws {
         let data = try FGIAutomationService.automaticScheduleTemplateData()
         try FGIAutomationService.validateAutomaticScheduleTemplate(data)
@@ -157,6 +276,77 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertEqual(
             outcome.failureMessage,
             "2026-08-04 자동 원자료 수집 중단 · KRX가 API 접근을 거부했습니다(HTTP 403). 승인이 완료됐다면 현재 키가 승인 계정에서 발급된 키인지 확인하세요 · 기존 확정값은 유지됩니다."
+        )
+    }
+
+    /// 증권사 보조 자료원이 거부한 날은 조치할 곳도 증권사다. 같은 코드·같은
+    /// HTTP 상태가 KRX에서도 오기 때문에, 이름을 갈라 두지 않으면 멀쩡한 KRX
+    /// 인증키를 다시 저장하며 하루를 보내게 된다.
+    func testBrokerageRejectionIsNotAttributedToKRX() throws {
+        let output = """
+        {
+          "date": "2026-08-21",
+          "status": "calculation_blocked",
+          "failures": [
+            {
+              "collector": "toss_brokerage",
+              "code": "collector_api_authorization_required",
+              "message": "토스증권이 접근을 거부했습니다(HTTP 403).",
+              "details": {"http_status": 403, "server_reason": "IP address not allowed / access_denied"}
+            }
+          ]
+        }
+        """
+
+        let outcome = try FGIAutomationService.parseOutcome(output, fallbackError: "", exitCode: 2)
+
+        XCTAssertEqual(
+            outcome.failedItems,
+            ["토스증권 접근 거부(HTTP 403): IP address not allowed / access_denied"]
+        )
+        XCTAssertEqual(
+            outcome.failureMessage,
+            "2026-08-21 자동 원자료 수집 중단 · 토스증권 접근이 거부되었습니다(HTTP 403). 아래 거부 사유를 보고 허용 IP 목록과 앱 승인 상태를 확인하세요 · 기존 확정값은 유지됩니다."
+        )
+        XCTAssertFalse(outcome.succeeded)
+    }
+
+    /// KRX가 그 세션을 아직 싣지 않은 것은 고장이 아니라 일정이다. 붉은
+    /// "수집 중단"으로 알리면, 이미 잠정치가 서 있는 정상적인 날마다 사용자가
+    /// 고칠 것을 찾아 나서게 된다.
+    func testAwaitingKRXPublicationReadsAsANoticeWithTheStandingProvisional() throws {
+        let output = """
+        {
+          "date": "2026-08-21",
+          "status": "awaiting_krx_publication",
+          "attempt": 0,
+          "pending_status": "provisional_close",
+          "result": {"date": "2026-08-21", "fear_greed_score": 53.7, "status": "provisional_close"},
+          "failures": [],
+          "validation_issues": []
+        }
+        """
+
+        let outcome = try FGIAutomationService.parseOutcome(output, fallbackError: "", exitCode: 0)
+
+        XCTAssertEqual(outcome.statusDisplayName, "KRX 확정자료 공개 전")
+        XCTAssertTrue(outcome.failedItems.isEmpty)
+        XCTAssertEqual(
+            outcome.awaitingPublicationMessage,
+            "2026-08-21 KRX 확정자료가 아직 공개되지 않아 장 종료 후 잠정치 53.7만 표시합니다. 공개되면 확정치로 바뀝니다."
+        )
+    }
+
+    func testAwaitingKRXPublicationWithoutAStandingValueStillAvoidsFailureWording() throws {
+        let output = """
+        {"date": "2026-08-21", "status": "awaiting_krx_publication", "failures": []}
+        """
+
+        let outcome = try FGIAutomationService.parseOutcome(output, fallbackError: "", exitCode: 0)
+
+        XCTAssertEqual(
+            outcome.awaitingPublicationMessage,
+            "2026-08-21 KRX 확정자료가 아직 공개되지 않았습니다. 공개되면 확정치로 계산합니다."
         )
     }
 
@@ -942,6 +1132,58 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertTrue(snapshot.components.isEmpty)
     }
 
+    func testHumanBackfillFindsInternalGapsBeyondSevenDays() throws {
+        func date(_ value: String) -> Date { DateParser.parse(value)! }
+        func snapshot(_ day: String, human: Bool, count: Int = 20) -> MarketSnapshot {
+            let posts = human ? (0..<count).map { LocalPost(timestamp: date(day), source: $0 % 2 == 0 ? "A" : "B", content: "상승") } : []
+            if let record = SentimentAnalyzer.aggregate(posts).first { return MarketSnapshot(record: record) }
+            return MarketSnapshot(record: ImportedRecord(timestamp: date(day), humanRawScore: nil, humanScore: nil, confidence: nil, fearGreedScore: nil, kospiOpen: nil, kospiHigh: nil, kospiLow: nil, kospiClose: 7000, postCount: nil, positiveRatio: nil, neutralRatio: nil, negativeRatio: nil, dataSource: nil, keywords: nil, sources: nil, hourly: nil, components: nil))
+        }
+        let existing = [snapshot("2015-08-27", human: false), snapshot("2026-08-25", human: true), snapshot("2026-08-26", human: false), snapshot("2026-09-04", human: true), snapshot("2026-09-06", human: true, count: 2)]
+        let days = HumanNewsBackfill.days(existing: existing, now: date("2026-09-10")).map(DateKey.make)
+        XCTAssertEqual(days.first, "2026-08-26")
+        for day in ["2026-08-26", "2026-08-29", "2026-09-03", "2026-09-06", "2026-09-10"] { XCTAssertTrue(days.contains(day)) }
+        XCTAssertFalse(days.contains("2026-09-04"))
+        let restored = existing + [snapshot("2026-09-03", human: true)]
+        XCTAssertFalse(HumanNewsBackfill.days(existing: restored, now: date("2026-09-10")).map(DateKey.make).contains("2026-09-03"))
+        XCTAssertEqual(HumanNewsBackfill.days(existing: [], now: date("2026-09-10")).count, 7)
+    }
+
+    func testHumanBackfillPreservesLargerAndMoreDiverseSamples() throws {
+        let day = DateParser.parse("2026-08-26")!
+        func record(_ count: Int, sources: Int) -> ImportedRecord {
+            SentimentAnalyzer.aggregate((0..<count).map { LocalPost(timestamp: day, source: "출처\($0 % sources)", content: "상승") })[0]
+        }
+        let original = MarketSnapshot(record: record(20, sources: 2))
+        for sample in [record(5, sources: 2), record(30, sources: 1)] {
+            let protected = HumanNewsBackfill.preservingExistingSamples([sample], existing: [original])[0]
+            XCTAssertNil(protected.humanScore)
+            XCTAssertNil(protected.postCount)
+            original.merge(protected)
+            XCTAssertEqual(original.postCount, 20)
+            XCTAssertEqual(original.sourceCount, 2)
+        }
+        let richer = HumanNewsBackfill.preservingExistingSamples([record(30, sources: 3)], existing: [original])[0]
+        XCTAssertEqual(richer.postCount, 30)
+        let retry = HumanNewsBackfill.preservingExistingSamples([record(5, sources: 2)], existing: [])[0]
+        XCTAssertEqual(retry.postCount, 5)
+    }
+
+    func testHumanBackfillUsesPublicationDayAndRejectsUndatedNews() throws {
+        let day = DateParser.parse("2026-08-26")!
+        let article = PublicNewsItem(title: "상승", source: "A", publishedAt: DateParser.parse("2026-08-25T15:00:00Z"))
+        let items = [article, article,
+                     PublicNewsItem(title: "다음날", source: "A", publishedAt: DateParser.parse("2026-08-26T15:00:00Z")),
+                     PublicNewsItem(title: "날짜 없음", source: "B", publishedAt: nil)]
+        let filtered = HumanNewsBackfill.items(items, on: day)
+        XCTAssertEqual(filtered.count, 1)
+        XCTAssertEqual(DateKey.make(try XCTUnwrap(filtered.first?.publishedAt)), "2026-08-26")
+        let url = PublicWebCollector.marketNewsURL(day: day)
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "q" }?.value ?? ""
+        XCTAssertTrue(query.contains("after:2026-08-26 before:2026-08-27"))
+        XCTAssertFalse(query.contains("when:7d"))
+    }
+
     func testNaverPublicMarketPageParsing() throws {
         let html = """
         <span id="time">2026.08.04 장마감</span>
@@ -962,6 +1204,33 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertEqual(value.yearHigh, 3_300)
         XCTAssertEqual(value.advances, 700)
         XCTAssertEqual(value.foreignNetBuy, -2_500)
+    }
+
+    func testNaverCurrentJSONAfterWebsiteRedesign() throws {
+        let basic = Data(#"{"itemCode":"KOSPI","localTradedAt":"2026-09-10T18:59:00+09:00","closePrice":"7,033.92","marketStatus":"CLOSE"}"#.utf8)
+        let details = Data(#"{"itemCode":"KOSPI","totalInfos":[{"code":"highPrice","value":"7,072.79"},{"code":"lowPrice","value":"6,898.45"},{"code":"highPriceOf52Weeks","value":"9,385.59"}],"upDownStockInfo":{"riseCount":"419","fallCount":"443"},"dealTrendInfo":{"bizdate":"20260910","foreignValue":"-26,217"}}"#.utf8)
+        let value = try NaverFinanceParser.currentJSON(from: basic, details: details)
+        XCTAssertEqual(DateKey.make(value.timestamp), "2026-09-10")
+        XCTAssertEqual(value.close, 7_033.92)
+        XCTAssertTrue(value.isClosed)
+        XCTAssertEqual(value.high, 7_072.79)
+        XCTAssertEqual(value.low, 6_898.45)
+        XCTAssertEqual(value.yearHigh, 9_385.59)
+        XCTAssertEqual(value.advances, 419)
+        XCTAssertEqual(value.declines, 443)
+        XCTAssertEqual(value.foreignNetBuy, -26_217)
+        let withoutDetails = try NaverFinanceParser.currentJSON(from: basic, details: Data("unavailable".utf8))
+        XCTAssertEqual(withoutDetails.close, value.close)
+        XCTAssertNil(withoutDetails.foreignNetBuy)
+        let stale = Data(String(decoding: details, as: UTF8.self).replacingOccurrences(of: "20260910", with: "20260909").utf8)
+        XCTAssertNil(try NaverFinanceParser.currentJSON(from: basic, details: stale).foreignNetBuy)
+        for status in ["OPEN", "UNKNOWN", "PRE"] {
+            let intraday = Data(String(decoding: basic, as: UTF8.self).replacingOccurrences(of: "CLOSE", with: status).utf8)
+            XCTAssertFalse(try NaverFinanceParser.currentJSON(from: intraday).isClosed)
+        }
+        for invalid in ["<html>redesigned page</html>", String(decoding: basic, as: UTF8.self).replacingOccurrences(of: "KOSPI", with: "KOSDAQ"), String(decoding: basic, as: UTF8.self).replacingOccurrences(of: "7,033.92", with: "0")] {
+            XCTAssertThrowsError(try NaverFinanceParser.currentJSON(from: Data(invalid.utf8)))
+        }
     }
 
     func testNaverKospiOHLCParsing() throws {

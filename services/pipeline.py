@@ -51,6 +51,12 @@ class DailyFGIPipeline:
             "new_low_count", "advances", "declines", "unchanged",
             "government_bond_3y_yield",
         ),
+        # 나무증권에는 지수 시세 창구가 없다. 국내 시세는 모두 상장 종목 단위라
+        # kospi_close는 애초에 만들어지지 않으므로 결측 자리표시자도 두지 않는다.
+        "namuh_brokerage": (
+            "eligible_kospi_count", "new_high_count", "new_low_count",
+            "advances", "declines", "unchanged", "government_bond_3y_yield",
+        ),
         "remote_raw": tuple(sorted({
             "kospi_close", "kospi200_close", "new_high_count", "new_low_count",
             "eligible_kospi_count", "advances", "declines", "put_option_value",
@@ -89,6 +95,7 @@ class DailyFGIPipeline:
         require_previous: bool = True,
         reuse_complete_raw: bool = True,
         intraday: bool = False,
+        provisional_close: bool = False,
     ) -> PipelineOutcome:
         self._report_progress(0.02, "거래일 확인", target_date.isoformat())
         now_kst = now.astimezone(SEOUL)
@@ -115,9 +122,10 @@ class DailyFGIPipeline:
             self._log(target_date, now_kst, attempt, "skipped", [failure], [])
             self._report_progress(1.0, "계산 중단", "KRX 휴장일")
             return PipelineOutcome(target_date, "skipped", attempt, None, (failure,), ())
-        # 장중 계산은 마감 전에 도는 것이 목적이므로 18:05 게이트를 지난다.
-        # 대신 결과가 final이 될 수 없고, 기존 final을 덮어쓰지도 못한다.
-        if not intraday and now_kst < self.calendar.finalization_cutoff(target_date):
+        # 오늘의 잠정 두 단계는 KRX 확정 전에 도는 것이 목적이므로 18:05
+        # 게이트를 지난다. 대신 결과가 final이 될 수 없고, 기존 final을
+        # 덮어쓰지도 못한다.
+        if not intraday and not provisional_close and now_kst < self.calendar.finalization_cutoff(target_date):
             failure = {"code": "before_finalization_cutoff", "message": "18:05 KST 이전에는 final을 생성하지 않습니다.", "source": "trading_calendar"}
             self._log(target_date, now_kst, attempt, "validation_failed", [failure], [])
             self._report_progress(1.0, "계산 중단", "장 마감 자료 확정 전")
@@ -145,6 +153,7 @@ class DailyFGIPipeline:
                 collect_only=collect_only,
                 require_previous=require_previous,
                 intraday=intraday,
+                provisional_close=provisional_close,
             )
 
         collector_count = max(1, len(self.collectors))
@@ -206,6 +215,7 @@ class DailyFGIPipeline:
             collect_only=collect_only,
             require_previous=require_previous,
             intraday=intraday,
+            provisional_close=provisional_close,
         )
 
     def _finish(
@@ -220,6 +230,7 @@ class DailyFGIPipeline:
         collect_only: bool,
         require_previous: bool,
         intraday: bool = False,
+        provisional_close: bool = False,
     ) -> PipelineOutcome:
         """Validate, calculate and persist from whatever raw is now on disk."""
 
@@ -235,6 +246,7 @@ class DailyFGIPipeline:
             previous_records=previous_records,
             require_previous=require_previous,
             intraday=intraday,
+            provisional_close=provisional_close,
         )
         snapshot = self.writer.write_snapshot(
             target_date,
@@ -243,7 +255,10 @@ class DailyFGIPipeline:
             failures=failures,
             validation_issues=[issue.as_dict() for issue in validation.issues],
         )
-        blocking_failures = self._blocking_failures(failures, target_records, intraday=intraday)
+        blocking_failures = self._blocking_failures(
+            failures, target_records,
+            intraday=intraday, provisional_close=provisional_close,
+        )
         if blocking_failures or not validation.valid:
             status = validation.status if not validation.valid else "collection_failed"
             self._log(target_date, now_kst, attempt, status, failures, [issue.as_dict() for issue in validation.issues])
@@ -269,14 +284,21 @@ class DailyFGIPipeline:
             previous_day = self.calendar.previous_trading_day(target_date)
             if previous_day is not None:
                 previous_result = self.writer.load_result(previous_day)
+            # 장중은 계산 버튼을 누른 바로 그 시각의 현재가가 기준이고,
+            # 장 종료 후는 정규장 종가 시각(15:30)이 기준이다.
+            data_cutoff_at = (
+                now_kst if intraday
+                else datetime.combine(target_date, time(15, 30), SEOUL)
+            )
             result = self.calculator.calculate_provisional(
                 stored,
                 target_date=target_date,
                 calculated_at=now_kst,
-                data_cutoff_at=datetime.combine(target_date, time(15, 30), SEOUL),
+                data_cutoff_at=data_cutoff_at,
                 raw_snapshot_path=str(snapshot),
                 previous_result=previous_result,
                 intraday=intraday,
+                provisional_close=provisional_close,
             )
         except FGICalculationError as error:
             failure = {"code": "calculation_blocked", "message": str(error), "source": "fgi_calculator"}
@@ -306,6 +328,7 @@ class DailyFGIPipeline:
         target_records: Sequence[CollectorRecord],
         *,
         intraday: bool,
+        provisional_close: bool,
     ) -> list[Mapping[str, Any]]:
         """The failures that must stop the day, out of everything that went wrong.
 
@@ -316,13 +339,13 @@ class DailyFGIPipeline:
         tier unreachable. A hole nothing filled still blocks, so the confirmed
         path is unchanged: it only ever reaches here with every field final.
 
-        An intraday run is the one case where the KRX failures are expected
-        rather than informative -- the exchange publishes nothing mid-session --
-        so they are recorded and stepped over, and 12항 carries the components
-        they would have fed.
+        Today's intraday and post-close provisional runs are the cases where KRX
+        failures are expected rather than informative: the Open API has not yet
+        published that session. They are recorded and stepped over; the
+        calculator carries the components those missing sources would have fed.
         """
 
-        if intraday:
+        if intraday or provisional_close:
             return []
         usable = {"final"} | PROVISIONAL_STATUSES
         covered = {

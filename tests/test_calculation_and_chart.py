@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, time
 from pathlib import Path
@@ -86,6 +88,162 @@ class CalculationAndChartTests(unittest.TestCase):
             refreshed = ChartRefresher(writer).refresh()
 
             self.assertEqual(refreshed, self.target)
+
+    def test_app_database_keeps_each_components_actual_source_date(self) -> None:
+        """전일 승계일을 대상일로 덮으면 앱의 완성도가 100%로 거짓 표시된다."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "app.sqlite3"
+            with closing(sqlite3.connect(database)) as connection:
+                connection.execute(
+                    """CREATE TABLE market_snapshots (
+                    day_key TEXT PRIMARY KEY NOT NULL, timestamp REAL NOT NULL,
+                    fear_greed_score REAL, fear_greed_status TEXT,
+                    calculated_at REAL, data_cutoff_at REAL,
+                    post_count INTEGER NOT NULL DEFAULT 0, data_source TEXT NOT NULL,
+                    imported_at REAL NOT NULL, keyword_metrics BLOB NOT NULL,
+                    source_metrics BLOB NOT NULL, hourly_metrics BLOB NOT NULL,
+                    component_metrics BLOB NOT NULL
+                    )"""
+                )
+            components = [
+                {
+                    "code": "S1", "score": 60, "raw_value": 1.1,
+                    "percentile": 60, "source_date": "2026-08-10",
+                },
+                {
+                    "code": "S4", "score": 40, "raw_value": 0.9,
+                    "percentile": 60, "source_date": "2026-08-07",
+                },
+            ]
+            row = {
+                "date": "2026-08-10", "fear_greed_score": "50.0",
+                "status": "intraday_provisional",
+                "calculated_at": "2026-08-10T15:05:00+09:00",
+                "data_cutoff_at": "2026-08-10T15:05:00+09:00",
+                "data_source": "KRX|토스증권",
+                "components_json": json.dumps(components),
+            }
+
+            ChartRefresher(ResultWriter(root), app_database_path=database)._upsert_app_database(row)
+
+            with closing(sqlite3.connect(database)) as connection:
+                encoded = connection.execute(
+                    "SELECT CAST(component_metrics AS TEXT) FROM market_snapshots WHERE day_key = ?",
+                    ("2026-08-10",),
+                ).fetchone()[0]
+            stored = json.loads(encoded)
+            self.assertEqual([item["sourceDate"] for item in stored], ["2026-08-10", "2026-08-07"])
+
+    def test_app_database_preserves_last_intraday_until_next_intraday_run(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "app.sqlite3"
+            with closing(sqlite3.connect(database)) as connection:
+                connection.execute(
+                    """CREATE TABLE market_snapshots (
+                    day_key TEXT PRIMARY KEY NOT NULL, timestamp REAL NOT NULL,
+                    fear_greed_score REAL, fear_greed_status TEXT,
+                    calculated_at REAL, data_cutoff_at REAL,
+                    post_count INTEGER NOT NULL DEFAULT 0, data_source TEXT NOT NULL,
+                    imported_at REAL NOT NULL, keyword_metrics BLOB NOT NULL,
+                    source_metrics BLOB NOT NULL, hourly_metrics BLOB NOT NULL,
+                    component_metrics BLOB NOT NULL
+                    )"""
+                )
+            refresher = ChartRefresher(ResultWriter(root), app_database_path=database)
+
+            def row(day: str, status: str, score: float, calculated: str) -> dict[str, str]:
+                return {
+                    "date": day,
+                    "fear_greed_score": str(score),
+                    "status": status,
+                    "calculated_at": calculated,
+                    "data_cutoff_at": calculated if status == "intraday_provisional" else f"{day}T15:30:00+09:00",
+                    "data_source": "KRX|토스증권",
+                    "components_json": json.dumps([]),
+                }
+
+            refresher._upsert_app_database(row(
+                "2026-08-10", "intraday_provisional", 47.2,
+                "2026-08-10T14:58:12+09:00",
+            ))
+            refresher._upsert_app_database(row(
+                "2026-08-10", "provisional_close", 50.9,
+                "2026-08-10T21:05:54+09:00",
+            ))
+
+            with closing(sqlite3.connect(database)) as connection:
+                stages = dict(connection.execute(
+                    "SELECT stage,fear_greed_score FROM fear_greed_stage_snapshots"
+                ).fetchall())
+                current = connection.execute(
+                    "SELECT fear_greed_score,fear_greed_status FROM market_snapshots WHERE day_key='2026-08-10'"
+                ).fetchone()
+            self.assertEqual(stages, {"intraday": 47.2, "close": 50.9})
+            self.assertEqual(current, (50.9, "provisional_close"))
+
+            # 다음 날 장 종료 후 계산은 전날 장중 칸을 지우지 않는다.
+            refresher._upsert_app_database(row(
+                "2026-08-11", "provisional_close", 52.0,
+                "2026-08-11T18:40:00+09:00",
+            ))
+            with closing(sqlite3.connect(database)) as connection:
+                intraday = connection.execute(
+                    "SELECT day_key,fear_greed_score FROM fear_greed_stage_snapshots WHERE stage='intraday'"
+                ).fetchone()
+            self.assertEqual(intraday, ("2026-08-10", 47.2))
+
+            # 다음 거래일 장중 계산이 들어왔을 때만 장중 칸이 교체된다.
+            refresher._upsert_app_database(row(
+                "2026-08-11", "intraday_provisional", 49.1,
+                "2026-08-11T10:15:03+09:00",
+            ))
+            with closing(sqlite3.connect(database)) as connection:
+                intraday = connection.execute(
+                    "SELECT day_key,fear_greed_score,data_cutoff_at FROM fear_greed_stage_snapshots WHERE stage='intraday'"
+                ).fetchone()
+            self.assertEqual(intraday[:2], ("2026-08-11", 49.1))
+            self.assertEqual(
+                intraday[2],
+                datetime.fromisoformat("2026-08-11T10:15:03+09:00").timestamp(),
+            )
+
+    def test_unchanged_final_does_not_rewrite_fixed_history_row(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "app.sqlite3"
+            with closing(sqlite3.connect(database)) as connection:
+                connection.execute(
+                    """CREATE TABLE market_snapshots (
+                    day_key TEXT PRIMARY KEY NOT NULL, timestamp REAL NOT NULL,
+                    fear_greed_score REAL, fear_greed_status TEXT,
+                    calculated_at REAL, data_cutoff_at REAL,
+                    post_count INTEGER NOT NULL DEFAULT 0, data_source TEXT NOT NULL,
+                    imported_at REAL NOT NULL, keyword_metrics BLOB NOT NULL,
+                    source_metrics BLOB NOT NULL, hourly_metrics BLOB NOT NULL,
+                    component_metrics BLOB NOT NULL
+                    )"""
+                )
+            row = {
+                "date": "2026-08-07", "fear_greed_score": "48.4",
+                "status": "final", "calculated_at": "2026-08-10T04:55:34+09:00",
+                "data_cutoff_at": "2026-08-07T15:30:00+09:00",
+                "data_source": "ECOS|KRX", "components_json": "[]",
+            }
+            refresher = ChartRefresher(ResultWriter(root), app_database_path=database)
+            refresher._upsert_app_database(row)
+            with closing(sqlite3.connect(database)) as connection:
+                first_imported_at = connection.execute(
+                    "SELECT imported_at FROM market_snapshots WHERE day_key='2026-08-07'"
+                ).fetchone()[0]
+            refresher._upsert_app_database(row)
+            with closing(sqlite3.connect(database)) as connection:
+                second_imported_at = connection.execute(
+                    "SELECT imported_at FROM market_snapshots WHERE day_key='2026-08-07'"
+                ).fetchone()[0]
+            self.assertEqual(first_imported_at, second_imported_at)
 
 
 if __name__ == "__main__":

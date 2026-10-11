@@ -43,6 +43,7 @@ def refresh_worker_marker(data_dir: Path) -> None:
 def execute_request(args: argparse.Namespace, request: dict[str, Any]) -> dict[str, Any]:
     command = [
         "/usr/bin/python3",
+        "-B",
         str(args.automation_root / "scripts/run_kospi_fgi.py"),
         "--data-dir", str(args.data_dir),
         "--config", str(args.automation_root / "config/kospi_fgi_v2_1.json"),
@@ -59,6 +60,7 @@ def execute_request(args: argparse.Namespace, request: dict[str, Any]) -> dict[s
         command.extend(["--raw-api-endpoint", endpoint])
 
     environment = os.environ.copy()
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
     token = str(request.get("raw_api_token") or "")
     if token:
         environment["KOSPI_FGI_RAW_API_TOKEN"] = token

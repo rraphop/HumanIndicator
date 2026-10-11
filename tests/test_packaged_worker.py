@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import plistlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +14,22 @@ from automation import run_packaged_worker
 
 
 class PackagedWorkerTests(unittest.TestCase):
+    def test_xcode_and_packaging_versions_stay_in_sync(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        with (root / "Packaging/Info.plist").open("rb") as stream:
+            info = plistlib.load(stream)
+        project = (root / "HumanIndicator.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+        release_notes = (root / "HumanIndicator/Views/ReleaseNotes.swift").read_text(encoding="utf-8")
+
+        marketing_versions = set(re.findall(r"MARKETING_VERSION = ([^;]+);", project))
+        build_versions = set(re.findall(r"CURRENT_PROJECT_VERSION = ([^;]+);", project))
+        first_release_version = re.search(r'version: "([^"]+)"', release_notes)
+
+        self.assertEqual(marketing_versions, {info["CFBundleShortVersionString"]})
+        self.assertEqual(build_versions, {info["CFBundleVersion"]})
+        self.assertIsNotNone(first_release_version)
+        self.assertEqual(first_release_version.group(1), info["CFBundleShortVersionString"])
+
     def test_manual_request_is_removed_and_response_is_written(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -62,6 +80,8 @@ class PackagedWorkerTests(unittest.TestCase):
 
         command = run.call_args.args[0]
         environment = run.call_args.kwargs["env"]
+        self.assertEqual(command[:2], ["/usr/bin/python3", "-B"])
+        self.assertEqual(environment["PYTHONDONTWRITEBYTECODE"], "1")
         self.assertNotIn("krx-one-shot-secret", command)
         self.assertEqual(environment["KRX_OPEN_API_AUTH_KEY"], "krx-one-shot-secret")
         self.assertNotIn("krx-one-shot-secret", json.dumps(result))

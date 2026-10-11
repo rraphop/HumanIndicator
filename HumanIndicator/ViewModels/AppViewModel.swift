@@ -37,9 +37,18 @@ enum PublicWebRecordPolicy {
 
 @MainActor
 final class AppViewModel: ObservableObject {
+    /// 실행이 값을 만들지 못하고 멈췄을 때만 쓰는 제목.
+    static let collectionFailureTitle = "수집 실패 항목"
+
     @Published var isWorking = false
     @Published var statusMessage: String?
-    @Published var statusIsError = false
+    /// 배너의 색. 대부분의 자리는 성공 아니면 실패라 `statusIsError`로 그대로
+    /// 쓰고, 기다림처럼 고장이 아닌 사정만 `.notice`로 올린다.
+    @Published var statusSeverity: StatusBanner.Severity = .success
+    var statusIsError: Bool {
+        get { statusSeverity == .error }
+        set { statusSeverity = newValue ? .error : .success }
+    }
     @Published var isCalculatingFGI = false
     @Published var fgiProgress = 0.0
     @Published var fgiProgressDetail = "실행 전"
@@ -48,6 +57,12 @@ final class AppViewModel: ObservableObject {
     @Published var fgiLastTargetDate = "-"
     @Published var fgiCalculationStatus = "실행 전"
     @Published var fgiFailedItems: [String] = []
+    /// 위 목록의 제목. 중단된 실행이면 실패 사유가, 값을 만들어 낸 실행이면
+    /// 아직 확정 전이라는 안내가 들어간다. 목록만 보면 둘이 똑같이 읽히므로
+    /// 제목이 그 차이를 말해 주어야 한다.
+    @Published var fgiFailedItemsTitle = AppViewModel.collectionFailureTitle
+    /// 목록이 실패 사유가 아니라 안내일 때 참.
+    @Published var fgiFailedItemsAreAdvisory = false
     @Published var fgiAutomaticScheduleStatus = "확인 중"
     @Published var isCheckingKRXOpenAPI = false
     @Published var krxOpenAPIServiceChecks = KRXOpenAPIServiceCheck.pendingServices
@@ -55,6 +70,7 @@ final class AppViewModel: ObservableObject {
     @Published var krxOpenAPICheckTargetDate = "-"
 
     func importFile(_ url: URL, into store: SnapshotStore) {
+        guard !isWorking, !isCheckingKRXOpenAPI else { return }
         isWorking = true
         statusMessage = nil
         statusIsError = false
@@ -81,6 +97,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func refreshRemote(endpointText: String, into store: SnapshotStore) async {
+        guard !isWorking, !isCheckingKRXOpenAPI else { return }
         guard let endpoint = URL(string: endpointText), !endpointText.isEmpty else {
             statusIsError = true
             statusMessage = "유효한 집계 API 주소를 입력하세요."
@@ -102,19 +119,84 @@ final class AppViewModel: ObservableObject {
     }
 
     func refreshFromPublicWeb(into store: SnapshotStore) async {
+        guard !isWorking, !isCheckingKRXOpenAPI else { return }
         isWorking = true
         statusMessage = "공개 웹 자료를 찾고 집계하는 중입니다…"
         statusIsError = false
         defer { isWorking = false }
         do {
-            let result = try await PublicWebCollector().collect()
+            let days = HumanNewsBackfill.days(existing: store.snapshots)
+            let result = try await PublicWebCollector().collect(newsDays: days) { [weak self] done, total in
+                self?.statusMessage = "인간지표 누락 날짜 수집 중 · \(done)/\(total)일 확인"
+            }
             let records = PublicWebRecordPolicy.applyingV21Hold(to: result.records, existing: store.snapshots)
-            let count = try store.upsert(records)
-            statusMessage = "공개 웹 보조자료 갱신 완료 · \(count)일 반영 · 기사 \(result.articleCount)건 · 시장 자료 \(result.componentCount)개 · 정식 S1~S7 결측 시 지수 미생성"
+            _ = try store.upsert(HumanNewsBackfill.preservingExistingSamples(records, existing: store.snapshots))
+            // 오늘은 아직 기사가 쌓이는 중이다. 표본이 모자란 것이 당연하므로
+            // 자료 부족으로 세지 않고 집계 중이라고만 적는다.
+            let todayKey = DateKey.make(.now)
+            let unresolved = result.unresolvedHumanDays.filter { key in
+                key != todayKey
+                    && !store.snapshots.contains { $0.dayKey == key && IndicatorEngine.humanDataStatus(for: $0).hasDisplayableScore }
+            }
+            statusMessage = "인간지표 \(result.requestedHumanDays.count)일 확인 · 기사 \(result.articleCount)건 · \(result.recoveredHumanDays.count)일 계산"
+            if result.unresolvedHumanDays.contains(todayKey) {
+                statusMessage! += " · 오늘(\(todayKey))은 기사 집계 중"
+            }
+            if !unresolved.isEmpty {
+                statusSeverity = .notice
+                statusMessage! += " · 자료 부족 \(unresolved.count)일(다음 계산 시 재시도): " + unresolved.joined(separator: ", ")
+            }
         } catch {
             statusIsError = true
             statusMessage = "웹 자동 집계 실패: \(error.localizedDescription)"
         }
+    }
+
+    /// 종합 대시보드의 자동계산. 인간지표 수집과 공포·탐욕 지수 계산을 이어서 돌린다.
+    ///
+    /// 웹 수집은 인간지표와 KOSPI 봉만 채우고 공포·탐욕 점수는 비워 둔다
+    /// (`PublicWebRecordPolicy`). 대시보드는 두 지표를 나란히 보여 주므로
+    /// 버튼 하나가 둘 다 최신으로 만들어야 하며, 그래서 정식 S1~S7 계산을
+    /// 한 번 더 이어 돌린다. 한쪽이 실패해도 다른 쪽은 그대로 진행하고
+    /// 결과는 두 줄로 함께 알린다.
+    func calculateAll(
+        force: Bool,
+        useRawAPI: Bool,
+        rawAPIEndpoint: String,
+        enablePlaywright: Bool,
+        into store: SnapshotStore
+    ) async {
+        guard !isWorking, !isCalculatingFGI, !isCheckingKRXOpenAPI else { return }
+        await refreshFromPublicWeb(into: store)
+        let humanMessage = statusMessage.map { "인간지표 · \($0)" }
+        let humanSeverity = statusSeverity
+        await calculateFearGreedIndex(
+            force: force,
+            useRawAPI: useRawAPI,
+            rawAPIEndpoint: rawAPIEndpoint,
+            enablePlaywright: enablePlaywright,
+            into: store
+        )
+        let fearGreedMessage = statusMessage.map { "공포·탐욕 · \($0)" }
+        let combined = [humanMessage, fearGreedMessage].compactMap { $0 }
+        statusMessage = combined.isEmpty ? nil : combined.joined(separator: "\n")
+        // 배너는 하나뿐이므로 둘 중 더 심각한 쪽의 색을 쓴다. 한쪽이 실패했는데
+        // 나중에 끝난 쪽이 성공이라는 이유로 초록 배너를 보이면 안 된다.
+        statusSeverity = Self.moreSevere(humanSeverity, statusSeverity)
+    }
+
+    private static func moreSevere(
+        _ lhs: StatusBanner.Severity,
+        _ rhs: StatusBanner.Severity
+    ) -> StatusBanner.Severity {
+        func rank(_ severity: StatusBanner.Severity) -> Int {
+            switch severity {
+            case .success: 0
+            case .notice: 1
+            case .error: 2
+            }
+        }
+        return rank(lhs) >= rank(rhs) ? lhs : rhs
     }
 
     /// Reattach to a calculation that outlived the app instance that began it.
@@ -148,13 +230,14 @@ final class AppViewModel: ObservableObject {
                 self.fgiLastTargetDate = targetDate
             }
         }
+        guard !Task.isCancelled else { return }
         // The worker has exited; whatever it finalized is already on disk.
         fgiLastCollectedAt = .now
-        fgiCalculationStatus = "계산 완료"
-        fgiPhase = "계산 완료"
+        fgiCalculationStatus = "계산 종료"
+        fgiPhase = "계산 종료"
         store.reloadFromExternalUpdate()
-        statusIsError = false
-        statusMessage = "진행 중이던 KOSPI FGI 계산이 끝나 그래프를 갱신했습니다."
+        statusSeverity = .notice
+        statusMessage = "이전 계산 작업이 종료되어 저장된 결과를 다시 읽었습니다. 최신 기준일과 계산 상태를 확인하세요."
     }
 
     func calculateFearGreedIndex(
@@ -175,6 +258,8 @@ final class AppViewModel: ObservableObject {
         isCalculatingFGI = true
         statusIsError = false
         fgiFailedItems = []
+        fgiFailedItemsTitle = Self.collectionFailureTitle
+        fgiFailedItemsAreAdvisory = false
         fgiProgress = 0
         fgiProgressDetail = bootstrap ? "초기 구축 범위를 확인하는 중" : "최근 완료 거래일을 확인하는 중"
         fgiLastTargetDate = "최근 거래일 확인 중"
@@ -192,6 +277,7 @@ final class AppViewModel: ObservableObject {
                 rawAPIToken: useRawAPI ? KeychainStore.read() : nil,
                 krxOpenAPIAuthKey: useRawAPI ? nil : KeychainStore.read(account: KeychainStore.krxOpenAPIAuthKeyAccount),
                 enablePlaywright: enablePlaywright,
+                brokerageProvider: UserDefaults.standard.string(forKey: "fgiBrokerageProvider"),
                 bootstrap: bootstrap,
                 progressHandler: { [weak self] progress in
                     guard let self else { return }
@@ -207,21 +293,45 @@ final class AppViewModel: ObservableObject {
             fgiLastTargetDate = outcome.targetDate
             fgiCalculationStatus = outcome.statusDisplayName
             fgiFailedItems = outcome.failedItems
+            fgiFailedItemsTitle = Self.collectionFailureTitle
+            fgiFailedItemsAreAdvisory = false
             if outcome.succeeded {
                 fgiProgress = 1
-                fgiPhase = outcome.status == "already_final" ? "기존 확정값 사용" : "계산 완료"
+                fgiPhase = outcome.statusDisplayName
                 fgiProgressDetail = outcome.targetDate
                 store.reloadFromExternalUpdate()
-                let completion = outcome.status == "already_final"
-                    ? "\(outcome.targetDate) 확정값이 이미 있어 재계산하지 않았습니다."
-                    : "\(outcome.targetDate) KOSPI FGI 계산과 그래프 갱신을 완료했습니다."
-                // Anomalies never block the result, so the only place the user
-                // can learn about them is here.
-                statusMessage = outcome.anomalies.isEmpty
-                    ? completion
-                    : "\(completion) 이상치 \(outcome.anomalies.count)건을 확인하세요."
-                fgiFailedItems = outcome.anomalies.map { "이상치 · \($0)" }
+                let completion = switch outcome.status {
+                case "already_final":
+                    "\(outcome.targetDate) 확정값이 이미 있어 재계산하지 않았습니다."
+                case "intraday_provisional", "provisional_intraday":
+                    "\(outcome.targetDate) 장중 잠정치 계산과 그래프 갱신을 완료했습니다."
+                case "provisional_close":
+                    "\(outcome.targetDate) 장 종료 후 잠정치 계산과 그래프 갱신을 완료했습니다."
+                default:
+                    "\(outcome.targetDate) 확정치 계산과 그래프 갱신을 완료했습니다."
+                }
+                // Advisories never block the result, so the only place the user
+                // can learn about them is here. Before KRX publishes the day,
+                // they are the expected state of a provisional run -- saying
+                // "이상치" there described a normal run as a broken one.
+                let advisory = outcome.isProvisional
+                    ? "KRX 확정자료 공개 전이라 잠정·미공개 항목 \(outcome.advisories.count)건이 있습니다."
+                    : "이상치 \(outcome.advisories.count)건을 확인하세요."
+                statusMessage = outcome.advisories.isEmpty ? completion : "\(completion) \(advisory)"
+                fgiFailedItems = outcome.advisories
+                fgiFailedItemsTitle = outcome.advisoryTitle
+                fgiFailedItemsAreAdvisory = true
                 statusIsError = false
+            } else if outcome.status == "awaiting_krx_publication" {
+                // KRX가 그 세션을 아직 싣지 않은 것뿐이다. 그 날은 이미 증권사
+                // 자료로 만든 잠정치로 서 있고, 공개되면 확정치로 바뀐다.
+                // 손댈 것이 없는 일을 붉은 실패로 알리지 않는다.
+                fgiProgress = 1
+                fgiPhase = outcome.statusDisplayName
+                fgiProgressDetail = outcome.targetDate
+                store.reloadFromExternalUpdate()
+                statusSeverity = .notice
+                statusMessage = outcome.awaitingPublicationMessage
             } else if outcome.status == "already_running" {
                 // This press did no work. Leave the gauge showing the run that
                 // is actually in flight and follow it instead of overwriting it.
@@ -273,7 +383,7 @@ final class AppViewModel: ObservableObject {
             statusIsError = connected != outcome.services.count
             statusMessage = connected == outcome.services.count
                 ? "KRX Open API 6개 서비스가 모두 연동되었습니다."
-                : "KRX Open API (connected)/(outcome.services.count)개 연동 · 실패 항목을 확인하세요."
+                : "KRX Open API \(connected)/\(outcome.services.count)개 연동 · 실패 항목을 확인하세요."
         } catch {
             krxOpenAPILastCheckedAt = .now
             krxOpenAPIServiceChecks = KRXOpenAPIServiceCheck.pendingServices.map { service in

@@ -54,7 +54,7 @@ enum IndicatorEngine {
         if let confidence = snapshot.confidence { return clamped(confidence) }
         guard snapshot.postCount > 0 else { return nil }
         let sample = min(70, log10(Double(snapshot.postCount) + 1) * 25)
-        let diversity = min(20, Double(snapshot.sources.count) * 5)
+        let diversity = min(20, Double(snapshot.sourceCount) * 5)
         let freshness = isDelayed(snapshot.timestamp) ? 0.0 : 10.0
         return clamped(sample + diversity + freshness)
     }
@@ -97,7 +97,7 @@ enum IndicatorEngine {
         guard posts >= HumanDataPolicy.minimumPostCount else { return .insufficient(.fewPosts(posts)) }
         // 출처별 집계를 담지 않는 옛 가져오기 기록은 0으로 들어온다. 출처 정보가
         // 없다는 이유만으로 이미 저장된 점수를 지우지 않는다.
-        let sources = snapshot.sources.count
+        let sources = snapshot.sourceCount
         if sources > 0 && sources < HumanDataPolicy.minimumSourceCount {
             return .insufficient(.fewSources(sources))
         }

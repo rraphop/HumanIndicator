@@ -24,14 +24,16 @@ class ChartRefresher:
         self.app_database_path = app_database_path
 
     def refresh(self, raw_records: Sequence[CollectorRecord] | None = None) -> date:
-        if self.cache_path.exists():
-            self.cache_path.unlink()
         stored_rows = self.writer.read_csv(self.writer.results_path)
         rows = [row for row in stored_rows if row.get("status") == "final"]
         if not rows:
             raise ChartRefreshError("그래프에 반영할 final 결과가 없습니다.")
         rows.sort(key=lambda row: row["date"])
-        ResultWriter.write_csv_atomic(self.cache_path, RESULT_COLUMNS, rows)
+        # 확정 이력은 한 번 저장되면 바뀌지 않는다. 내용이 같은데도 전체 CSV를
+        # 지우고 다시 쓰면 앱 DB까지 전 기간이 갱신된 것처럼 보여 차트가 통째로
+        # 다시 만들어진다. 실제 확정 이력이 달라졌을 때만 캐시를 교체한다.
+        if self.writer.read_csv(self.cache_path) != rows:
+            ResultWriter.write_csv_atomic(self.cache_path, RESULT_COLUMNS, rows)
         latest_result_date = date.fromisoformat(rows[-1]["date"])
         latest_raw_date = self._latest_complete_raw_date(raw_records)
         # During a catch-up run, raw records can legitimately be ahead of the
@@ -188,7 +190,11 @@ class ChartRefresher:
                 "name": component_names[item["code"]],
                 "score": item["score"], "weight": 1 / 7,
                 "rawValue": item["raw_value"], "percentile": item["percentile"],
-                "sourceDate": row["date"], "source": row["data_source"],
+                # 결측 구성요소는 전 거래일 점수를 잇는다. 계산 결과가 이미
+                # 구성요소별 실제 출처일을 들고 있으므로, 앱 DB로 옮길 때 그
+                # 날짜를 대상일로 덮으면 완성도와 '전일 승계' 안내가 모두 틀린다.
+                "sourceDate": item.get("source_date") or row["date"],
+                "source": row["data_source"],
             }
             for item in components
         ]
@@ -197,19 +203,75 @@ class ChartRefresher:
         connection = sqlite3.connect(path, timeout=30)
         try:
             connection.execute("BEGIN IMMEDIATE")
-            existing = connection.execute("SELECT fear_greed_status FROM market_snapshots WHERE day_key = ?", (row["date"],)).fetchone()
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS fear_greed_stage_snapshots (
+                stage TEXT PRIMARY KEY NOT NULL,
+                day_key TEXT NOT NULL,
+                timestamp REAL NOT NULL,
+                fear_greed_score REAL NOT NULL,
+                fear_greed_status TEXT NOT NULL,
+                calculated_at REAL,
+                data_cutoff_at REAL,
+                data_source TEXT NOT NULL,
+                imported_at REAL NOT NULL,
+                component_metrics BLOB NOT NULL
+                )"""
+            )
+            stage = self._stage_for_status(status)
+            if stage is not None:
+                # 단계별 마지막 값을 따로 보존한다. 장 종료 후 값이나 확정치가
+                # 들어와도 장중 값은 그대로 남고, 다음 장중 계산만 그 칸을 바꾼다.
+                connection.execute(
+                    """INSERT INTO fear_greed_stage_snapshots (
+                    stage,day_key,timestamp,fear_greed_score,fear_greed_status,
+                    calculated_at,data_cutoff_at,data_source,imported_at,component_metrics
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(stage) DO UPDATE SET
+                    day_key=excluded.day_key,timestamp=excluded.timestamp,
+                    fear_greed_score=excluded.fear_greed_score,
+                    fear_greed_status=excluded.fear_greed_status,
+                    calculated_at=excluded.calculated_at,
+                    data_cutoff_at=excluded.data_cutoff_at,
+                    data_source=excluded.data_source,
+                    imported_at=excluded.imported_at,
+                    component_metrics=excluded.component_metrics
+                    WHERE excluded.day_key > fear_greed_stage_snapshots.day_key
+                       OR (excluded.day_key = fear_greed_stage_snapshots.day_key
+                           AND COALESCE(excluded.calculated_at, 0)
+                               > COALESCE(fear_greed_stage_snapshots.calculated_at, 0))""",
+                    (
+                        stage, row["date"], timestamp, float(row["fear_greed_score"]),
+                        status, calculated_at, cutoff, row["data_source"],
+                        datetime.now().timestamp(), encoded,
+                    ),
+                )
+            existing = connection.execute(
+                """SELECT fear_greed_score,fear_greed_status,calculated_at,
+                   data_cutoff_at,data_source,component_metrics
+                   FROM market_snapshots WHERE day_key = ?""",
+                (row["date"],),
+            ).fetchone()
             if existing:
                 # 확정된 날은 잠정치로 되돌리지 않는다. 같은 날을 장중에 여러 번
                 # 계산하고 마감 후 확정으로 올리는 순서만 허용된다.
-                if existing[0] == "final" and status != "final":
-                    connection.rollback()
+                if existing[1] == "final" and status != "final":
+                    connection.commit()
                     return
-                connection.execute(
-                    """UPDATE market_snapshots SET fear_greed_score=?, fear_greed_status=?,
-                    calculated_at=?, data_cutoff_at=?, data_source=?, component_metrics=?, imported_at=?
-                    WHERE day_key=?""",
-                    (float(row["fear_greed_score"]), status, calculated_at, cutoff, row["data_source"], encoded, datetime.now().timestamp(), row["date"]),
+                unchanged = (
+                    existing[0] == float(row["fear_greed_score"])
+                    and existing[1] == status
+                    and existing[2] == calculated_at
+                    and existing[3] == cutoff
+                    and existing[4] == row["data_source"]
+                    and existing[5] == encoded
                 )
+                if not unchanged:
+                    connection.execute(
+                        """UPDATE market_snapshots SET fear_greed_score=?, fear_greed_status=?,
+                        calculated_at=?, data_cutoff_at=?, data_source=?, component_metrics=?, imported_at=?
+                        WHERE day_key=?""",
+                        (float(row["fear_greed_score"]), status, calculated_at, cutoff, row["data_source"], encoded, datetime.now().timestamp(), row["date"]),
+                    )
             else:
                 connection.execute(
                     """INSERT INTO market_snapshots (
@@ -224,3 +286,13 @@ class ChartRefresher:
             raise
         finally:
             connection.close()
+
+    @staticmethod
+    def _stage_for_status(status: str) -> str | None:
+        if status in {"intraday_provisional", "provisional_intraday"}:
+            return "intraday"
+        if status == "provisional_close":
+            return "close"
+        if status == "final":
+            return "final"
+        return None

@@ -17,6 +17,9 @@ struct PublicWebAggregation {
     let records: [ImportedRecord]
     let articleCount: Int
     let componentCount: Int
+    var requestedHumanDays: [String] = []
+    var recoveredHumanDays: [String] = []
+    var unresolvedHumanDays: [String] = []
 }
 
 struct PublicMarketDay: Hashable {
@@ -56,6 +59,54 @@ struct PublicNewsItem: Hashable {
     let publishedAt: Date?
 }
 
+/// Only human-indicator history defines the start. KOSPI training history can
+/// span decades and must not turn a button click into decades of news requests.
+enum HumanNewsBackfill {
+    static func days(existing: [MarketSnapshot], now: Date = .now) -> [Date] {
+        let calendar = SentimentAnalyzer.seoulCalendar
+        let today = calendar.startOfDay(for: now)
+        let start = existing.filter { $0.humanScore != nil }.map(\.timestamp).min()
+            .map { calendar.startOfDay(for: $0) }
+            ?? calendar.date(byAdding: .day, value: -6, to: today)!
+        let byDay = Dictionary(existing.map { ($0.dayKey, $0) }, uniquingKeysWith: { first, _ in first })
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today)!
+        var date = start
+        var days: [Date] = []
+        while date <= today {
+            if date >= yesterday || !IndicatorEngine.humanDataStatus(for: byDay[DateKey.make(date)]).hasDisplayableScore {
+                days.append(date)
+            }
+            date = calendar.date(byAdding: .day, value: 1, to: date)!
+        }
+        return days
+    }
+
+    static func preservingExistingSamples(_ records: [ImportedRecord], existing: [MarketSnapshot]) -> [ImportedRecord] {
+        let byDay = Dictionary(existing.map { ($0.dayKey, $0) }, uniquingKeysWith: { first, _ in first })
+        return records.map { record in
+            guard let old = byDay[DateKey.make(record.timestamp)], old.humanScore != nil,
+                  let count = record.postCount else { return record }
+            let losesUsableSample = IndicatorEngine.humanDataStatus(for: old).hasDisplayableScore
+                && !IndicatorEngine.humanDataStatus(for: MarketSnapshot(record: record)).hasDisplayableScore
+            guard count < old.postCount || losesUsableSample else { return record }
+            var copy = record
+            copy.humanScore = nil; copy.humanRawScore = nil; copy.postCount = nil
+            copy.positiveRatio = nil; copy.neutralRatio = nil; copy.negativeRatio = nil
+            copy.keywords = nil; copy.sources = nil; copy.hourly = nil; copy.confidence = nil
+            return copy
+        }
+    }
+
+    static func items(_ items: [PublicNewsItem], on day: Date) -> [PublicNewsItem] {
+        let key = DateKey.make(day)
+        var seen = Set<String>()
+        return items.filter {
+            guard let published = $0.publishedAt, DateKey.make(published) == key else { return false }
+            return seen.insert($0.title.trimmingCharacters(in: .whitespacesAndNewlines)).inserted
+        }
+    }
+}
+
 /// API 키 없이 개인용 공개 웹 페이지와 RSS를 읽어 일별 집계만 만든다.
 /// 로그인, CAPTCHA, 브라우저 검증 또는 접근 제한은 우회하지 않는다.
 struct PublicWebCollector {
@@ -65,17 +116,23 @@ struct PublicWebCollector {
         self.session = session
     }
 
-    func collect() async throws -> PublicWebAggregation {
-        let currentURL = URL(string: "https://finance.naver.com/sise/sise_index.naver?code=KOSPI")!
+    func collect(
+        newsDays: [Date]? = nil,
+        progress: (@MainActor @Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> PublicWebAggregation {
+        let currentURL = URL(string: "https://m.stock.naver.com/api/index/KOSPI/basic")!
+        let detailURL = URL(string: "https://m.stock.naver.com/api/index/KOSPI/integration")!
         let vixURL = URL(string: "https://fred.stlouisfed.org/graph/fredgraph.csv?id=VIXCLS")!
-        let newsURL = Self.marketNewsURL()
+        let requested = newsDays ?? HumanNewsBackfill.days(existing: [])
+        let days = Array(Set(requested.map { SentimentAnalyzer.seoulCalendar.startOfDay(for: $0) })).sorted()
 
-        async let currentData = fetch(currentURL, accept: "text/html")
+        async let currentData = fetch(currentURL, accept: "application/json")
+        async let detailData = optionalFetch(detailURL, accept: "application/json")
         async let historyDays = fetchHistory()
         async let vixData = optionalFetch(vixURL, accept: "text/csv")
-        async let newsData = optionalFetch(newsURL, accept: "application/rss+xml, application/xml")
+        async let newsResults = fetchNews(days: days, progress: progress)
 
-        let current = try NaverFinanceParser.current(from: try await currentData)
+        let current = try NaverFinanceParser.currentJSON(from: try await currentData, details: await detailData)
         var history = await historyDays
         // 일별 OHLC 응답이 아직 오늘 행을 제공하지 않을 때만 현재 종가를 보충한다.
         // 이미 받은 OHLC를 종가 전용 행으로 덮어쓰지 않는다.
@@ -87,7 +144,7 @@ struct PublicWebCollector {
         history = Self.deduplicated(history)
 
         let vixValues = await vixData.map(FREDVIXParser.values(from:)) ?? []
-        let newsItems = await newsData.map(GoogleNewsRSSParser.items(from:)) ?? []
+        let newsItems = await newsResults
         let components = PublicWebScoring.components(current: current, history: history, vixValues: vixValues)
         guard PublicWebScoring.weightedScore(components) != nil else {
             throw PublicWebCollectorError.marketDataUnavailable
@@ -97,13 +154,9 @@ struct PublicWebCollector {
         // Prefer each headline's own publication time. Falling back to the market
         // snapshot time for everything is what previously stacked every post into
         // a single hour of the day.
-        let newsPosts = uniqueNews.map {
-            LocalPost(
-                timestamp: $0.publishedAt ?? current.timestamp,
-                source: $0.source,
-                content: $0.title,
-                hasTimeOfDay: $0.publishedAt != nil
-            )
+        let newsPosts = uniqueNews.compactMap { item -> LocalPost? in
+            guard let published = item.publishedAt else { return nil }
+            return LocalPost(timestamp: published, source: item.source, content: item.title)
         }
         // 하루씩 집계한 결과를 각자의 날짜에 맞춰 쓴다. 예전에는 `.first`,
         // 즉 가장 이른 날의 집계를 오늘 값으로 저장해서, 며칠 전 기사로 만든
@@ -198,7 +251,50 @@ struct PublicWebCollector {
             ))
         }
 
-        return PublicWebAggregation(records: records, articleCount: uniqueNews.count, componentCount: components.count)
+        let recovered = humanByDay.filter {
+            ($0.value.postCount ?? 0) >= HumanDataPolicy.minimumPostCount
+                && ($0.value.sources?.count ?? 0) >= HumanDataPolicy.minimumSourceCount
+        }.keys.sorted()
+        let requestedKeys = days.map(DateKey.make)
+        return PublicWebAggregation(
+            records: records, articleCount: uniqueNews.count, componentCount: components.count,
+            requestedHumanDays: requestedKeys, recoveredHumanDays: recovered,
+            unresolvedHumanDays: requestedKeys.filter { !recovered.contains($0) }
+        )
+    }
+
+    private func fetchNews(
+        days: [Date], progress: (@MainActor @Sendable (Int, Int) -> Void)?
+    ) async -> [PublicNewsItem] {
+        var collected: [PublicNewsItem] = []
+        // Four dates at a time bounds traffic while covering the entire gap.
+        for offset in stride(from: 0, to: days.count, by: 4) {
+            let batch = Array(days[offset..<min(offset + 4, days.count)])
+            let values = await withTaskGroup(of: [PublicNewsItem].self) { group in
+                for day in batch {
+                    group.addTask {
+                        var items: [PublicNewsItem] = []
+                        // Google date filters and RSS publication dates can differ.
+                        // Search both adjacent windows, then keep only the actual KST day.
+                        for shift in [-1, 0] {
+                            guard !Task.isCancelled else { return [] }
+                            let start = SentimentAnalyzer.seoulCalendar.date(byAdding: .day, value: shift, to: day)!
+                            if let data = await optionalFetch(Self.marketNewsURL(day: start), accept: "application/rss+xml, application/xml") {
+                                items += GoogleNewsRSSParser.items(from: data)
+                            }
+                        }
+                        return HumanNewsBackfill.items(items, on: day)
+                    }
+                }
+                var result: [PublicNewsItem] = []
+                for await items in group { result += items }
+                return result
+            }
+            collected += values
+            await progress?(min(offset + batch.count, days.count), days.count)
+            if Task.isCancelled { break }
+        }
+        return collected
     }
 
     private func fetchHistory() async -> [PublicMarketDay] {
@@ -247,13 +343,11 @@ struct PublicWebCollector {
         return data
     }
 
-    private static func marketNewsURL() -> URL {
+    static func marketNewsURL(day: Date) -> URL {
+        let end = SentimentAnalyzer.seoulCalendar.date(byAdding: .day, value: 1, to: day)!
         var components = URLComponents(string: "https://news.google.com/rss/search")!
         components.queryItems = [
-            // 7일. 앱을 며칠 켜지 않아도 그 사이 날짜가 메워지도록 3일에서 넓혔다.
-            // RSS는 과거 아카이브가 아니라 최근 피드라서, 이보다 크게 늘려도
-            // 건수 상한에 걸려 특정 과거 날짜를 되살리지는 못한다.
-            URLQueryItem(name: "q", value: "(코스피 OR 코스닥 OR 증시 OR 주식시장) when:7d"),
+            URLQueryItem(name: "q", value: "(코스피 OR 코스닥 OR 증시 OR 주식시장) after:\(DateKey.make(day)) before:\(DateKey.make(end))"),
             URLQueryItem(name: "hl", value: "ko"),
             URLQueryItem(name: "gl", value: "KR"),
             URLQueryItem(name: "ceid", value: "KR:ko")
@@ -269,7 +363,10 @@ struct PublicWebCollector {
 
     private static func deduplicated(_ items: [PublicNewsItem]) -> [PublicNewsItem] {
         var seen = Set<String>()
-        return items.filter { seen.insert($0.title.trimmingCharacters(in: .whitespacesAndNewlines)).inserted }
+        return items.filter {
+            let day = $0.publishedAt.map(DateKey.make) ?? "undated"
+            return seen.insert(day + "|" + $0.title.trimmingCharacters(in: .whitespacesAndNewlines)).inserted
+        }
     }
 }
 
@@ -280,6 +377,41 @@ enum NaverFinanceParser {
         let openPrice: String
         let highPrice: String
         let lowPrice: String
+    }
+
+    /// The legacy HTML URL now redirects to the redesigned stock site.
+    /// Read the public structured response without depending on page markup.
+    static func currentJSON(from data: Data, details: Data? = nil) throws -> PublicMarketCurrent {
+        struct Basic: Decodable {
+            let itemCode: String
+            let localTradedAt: String
+            let closePrice: String
+            let marketStatus: String
+        }
+        guard let basic = try? JSONDecoder().decode(Basic.self, from: data),
+              basic.itemCode == "KOSPI",
+              let timestamp = DateParser.parse(basic.localTradedAt),
+              let close = WebText.number(basic.closePrice), close.isFinite, close > 0 else {
+            throw PublicWebCollectorError.marketDataUnavailable
+        }
+        // Details are optional; a failed auxiliary request must not discard a valid quote.
+        let object = details.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let validDetails = object?["itemCode"] as? String == "KOSPI" ? object : nil
+        let infos = validDetails?["totalInfos"] as? [[String: Any]] ?? []
+        func info(_ code: String) -> Double? {
+            WebText.number(infos.first { $0["code"] as? String == code }?["value"] as? String)
+        }
+        let breadth = validDetails?["upDownStockInfo"] as? [String: String]
+        let flow = validDetails?["dealTrendInfo"] as? [String: String]
+        let flowDate = DateKey.make(timestamp).replacingOccurrences(of: "-", with: "")
+        return PublicMarketCurrent(
+            timestamp: timestamp, close: close, isClosed: basic.marketStatus == "CLOSE",
+            high: info("highPrice"), low: info("lowPrice"),
+            yearHigh: info("highPriceOf52Weeks"), yearLow: info("lowPriceOf52Weeks"),
+            advances: WebText.integer(breadth?["riseCount"]),
+            declines: WebText.integer(breadth?["fallCount"]),
+            foreignNetBuy: flow?["bizdate"] == flowDate ? WebText.number(flow?["foreignValue"]) : nil
+        )
     }
 
     static func current(from data: Data) throws -> PublicMarketCurrent {

@@ -8,19 +8,68 @@ struct FGIAutomationOutcome {
     let failedItems: [String]
     let failureCodes: [String]
     let apiHTTPStatuses: [Int]
-    /// Unusual-but-usable values seen during a run that still produced a final.
-    let anomalies: [String]
+    /// KRX가 아직 공개하지 않은 세션에 이미 서 있는 값과 그 단계. 확정 전이라
+    /// 잠정치이며, 공개되는 대로 확정치로 바뀐다.
+    let pendingScore: Double?
+    let pendingStatus: String?
+    /// 승인 거부를 돌려보낸 자료원의 이름. 같은 코드와 같은 HTTP 상태가 KRX와
+    /// 증권사 양쪽에서 오므로, 이것이 있어야 어느 쪽을 손봐야 하는지 적을 수 있다.
+    let rejectedSources: [String]
+    /// Notes from a run that still produced a value: inputs the exchange has not
+    /// published yet, brokerage stand-ins, and genuine outliers. They are not
+    /// collection failures and must not be titled as such.
+    let advisories: [String]
     let rawOutput: String
 
-    var succeeded: Bool { status == "final" || status == "already_final" }
+    var succeeded: Bool {
+        ["final", "already_final", "provisional_close", "intraday_provisional"].contains(status)
+    }
+
+    /// True for the two tiers KRX has not confirmed yet.
+    var isProvisional: Bool {
+        ["provisional_close", "intraday_provisional", "provisional_intraday"].contains(status)
+    }
+
+    /// Title for the advisory list. A run that succeeded on brokerage values is
+    /// waiting on the exchange, not failing; only the wording tells them apart.
+    var advisoryTitle: String {
+        switch status {
+        case "intraday_provisional", "provisional_intraday": "장중이라 KRX 확정자료 공개 전인 항목"
+        case "provisional_close": "KRX 확정자료 공개 전인 항목"
+        default: "확인이 필요한 항목"
+        }
+    }
 
     var statusDisplayName: String {
         Self.statusName(status)
     }
 
+    /// KRX가 그 세션을 아직 싣지 않았다는 고지. 고장이 아니라 일정이므로
+    /// "수집 중단"이라고 쓰지 않고, 그 자리에 서 있는 잠정치를 그대로 알린다.
+    var awaitingPublicationMessage: String {
+        guard let pendingScore else {
+            return "\(targetDate) KRX 확정자료가 아직 공개되지 않았습니다. 공개되면 확정치로 계산합니다."
+        }
+        let tier = Self.statusName(pendingStatus ?? "provisional_close")
+        return "\(targetDate) KRX 확정자료가 아직 공개되지 않아 \(tier) \(String(format: "%.1f", pendingScore))만 표시합니다. 공개되면 확정치로 바뀝니다."
+    }
+
     var failureMessage: String {
         let reason: String
-        if failureCodes.contains("collector_api_authorization_required") {
+        if failureCodes.contains("collector_api_authorization_required"),
+           !rejectedSources.isEmpty,
+           rejectedSources.allSatisfy(FGIAutomationService.isBrokerageSourceName) {
+            // 거부한 곳이 증권사면 조치할 곳도 증권사다. KRX 인증키를 확인하라고
+            // 적으면 멀쩡한 키를 다시 저장하며 하루를 보내게 된다.
+            let names = rejectedSources.joined(separator: ", ")
+            if apiHTTPStatuses.contains(403) {
+                reason = "\(names) 접근이 거부되었습니다(HTTP 403). 아래 거부 사유를 보고 허용 IP 목록과 앱 승인 상태를 확인하세요"
+            } else if apiHTTPStatuses.contains(401) {
+                reason = "\(names)에 저장한 자격증명이 거부되었습니다(HTTP 401). 앱 키와 시크릿을 다시 저장한 뒤 재시도하세요"
+            } else {
+                reason = "\(names) 인증 요청이 거부되었습니다. 아래 거부 사유를 확인하세요"
+            }
+        } else if failureCodes.contains("collector_api_authorization_required") {
             if apiHTTPStatuses.contains(401) {
                 reason = "KRX가 저장된 인증키를 인정하지 않았습니다(HTTP 401). 인증키를 다시 저장한 뒤 재시도하세요"
             } else if apiHTTPStatuses.contains(403) {
@@ -58,6 +107,8 @@ struct FGIAutomationOutcome {
         switch status {
         case "final": "계산 완료"
         case "already_final": "기존 확정값 사용"
+        case "provisional_close": "장 종료 후 잠정치"
+        case "intraday_provisional", "provisional_intraday": "장중 잠정치"
         case "validation_failed": "원자료 검증 실패"
         case "collection_failed": "원자료 수집 실패"
         case "collector_auth_required": "KRX 로그인 필요"
@@ -75,6 +126,7 @@ struct FGIAutomationOutcome {
         case "catchup_blocked": "누락 거래일 계산 중단"
         case "catchup_partial": "일부 거래일만 계산됨"
         case "before_finalization_cutoff": "장 마감 자료 확정 전"
+        case "awaiting_krx_publication": "KRX 확정자료 공개 전"
         case "not_trading_day": "KRX 휴장일"
         case "worker_failed": "작업기 실행 실패"
         case "already_running": "이미 계산 중"
@@ -195,6 +247,7 @@ struct FGIAutomationService {
         rawAPIToken: String?,
         krxOpenAPIAuthKey: String?,
         enablePlaywright: Bool,
+        brokerageProvider: String? = nil,
         bootstrap: Bool = false,
         progressHandler: (@MainActor @Sendable (FGIAutomationProgress) -> Void)? = nil
     ) async throws -> FGIAutomationOutcome {
@@ -231,15 +284,23 @@ struct FGIAutomationService {
             environment["KRX_OPEN_API_AUTH_KEY"] = authKey
         }
         // 증권사 자격증명은 `id:secret` 한 줄로 보관하고 자식 프로세스 환경으로만
-        // 전달한다. 파일이나 명령줄에는 남지 않는다.
-        if let credential = KeychainStore.read(account: BrokerageProvider.toss.keychainAccount)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !credential.isEmpty {
+        // 전달한다. 파일이나 명령줄에는 남지 않는다. 저장해 둔 곳은 모두 넘겨
+        // 한 곳이 실패해도 다른 곳이 그 자리를 메울 수 있게 한다.
+        for provider in BrokerageProvider.allCases {
+            guard let keys = provider.credentialEnvironmentKeys,
+                  let credential = KeychainStore.read(account: provider.keychainAccount)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !credential.isEmpty else { continue }
             let parts = credential.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
             if parts.count == 2 {
-                environment["TOSS_CLIENT_ID"] = String(parts[0]).trimmingCharacters(in: .whitespaces)
-                environment["TOSS_CLIENT_SECRET"] = String(parts[1]).trimmingCharacters(in: .whitespaces)
+                environment[keys.identifier] = String(parts[0]).trimmingCharacters(in: .whitespaces)
+                environment[keys.secret] = String(parts[1]).trimmingCharacters(in: .whitespaces)
             }
+        }
+        // 같은 항목을 여러 증권사가 주면 여기서 고른 곳의 값이 남는다.
+        if let preferred = brokerageProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preferred.isEmpty {
+            environment["FGI_BROKERAGE_PRIORITY"] = preferred
         }
 
         let result = try await Self.executePython(
@@ -304,7 +365,7 @@ struct FGIAutomationService {
         guard let locations = try? Self.locations() else { return }
         let path = locations.dataDirectory.appendingPathComponent(Self.activeRunFileName)
         var lastData: Data?
-        while let progress = Self.activeRun() {
+        while !Task.isCancelled, let progress = Self.activeRun() {
             let data = try? Data(contentsOf: path)
             if data != lastData {
                 lastData = data
@@ -346,8 +407,10 @@ struct FGIAutomationService {
         let outputPipe = Pipe()
         let errorPipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = arguments
-        process.environment = environment
+        process.arguments = ["-B"] + arguments
+        var pythonEnvironment = environment
+        pythonEnvironment["PYTHONDONTWRITEBYTECODE"] = "1"
+        process.environment = pythonEnvironment
         process.currentDirectoryURL = workingDirectory
         process.standardOutput = outputPipe
         process.standardError = errorPipe
@@ -562,11 +625,15 @@ struct FGIAutomationService {
         let status = object["status"] as? String ?? (exitCode == 0 ? "ok" : "failed")
         let attempt = object["attempt"] as? Int ?? 0
         let failures = object["failures"] as? [[String: Any]] ?? []
+        let result = object["result"] as? [String: Any]
+        let pendingScore = result?["fear_greed_score"] as? Double
+        let pendingStatus = object["pending_status"] as? String ?? result?["status"] as? String
         let issues = object["validation_issues"] as? [[String: Any]] ?? []
         var failureCodes: [String] = []
         var groupedCollectors: [String: [String]] = [:]
         var coveredFields = Set<String>()
         var apiHTTPStatuses = Set<Int>()
+        var rejectedSources: [String] = []
 
         for failure in failures {
             let collector = failure["collector"] as? String ?? failure["source"] as? String ?? "source"
@@ -575,13 +642,22 @@ struct FGIAutomationService {
             let details = failure["details"] as? [String: Any]
             let endpoint = details?["endpoint"] as? String
             let httpStatus = details?["http_status"] as? Int
-            if code == "collector_api_authorization_required", let httpStatus {
-                apiHTTPStatuses.insert(httpStatus)
+            if code == "collector_api_authorization_required" {
+                if let httpStatus { apiHTTPStatuses.insert(httpStatus) }
+                let owner = rejectingSourceName(collector)
+                if !rejectedSources.contains(owner) { rejectedSources.append(owner) }
             }
-            let collectorLabel = code == "collector_api_authorization_required"
+            var collectorLabel = code == "collector_api_authorization_required"
                 ? openAPIServiceName(endpoint) ?? collectorName(collector)
                 : collectorName(collector)
-            let category = failureCategory(code: code, httpStatus: httpStatus)
+            // 자료원이 스스로 밝힌 거부 사유는 우리가 지어낸 어떤 안내보다 정확하다.
+            // 범주 이름이 이미 그 자료원을 부르고 있으면 이름을 두 번 적지 않는다.
+            if let serverReason = details?["server_reason"] as? String, !serverReason.isEmpty {
+                collectorLabel = collectorLabel == rejectingSourceName(collector)
+                    ? serverReason
+                    : "\(collectorLabel) · \(serverReason)"
+            }
+            let category = failureCategory(code: code, httpStatus: httpStatus, collector: collector)
             if groupedCollectors[category]?.contains(collectorLabel) != true {
                 groupedCollectors[category, default: []].append(collectorLabel)
             }
@@ -625,7 +701,10 @@ struct FGIAutomationService {
             },
             failureCodes: failureCodes,
             apiHTTPStatuses: apiHTTPStatuses.sorted(),
-            anomalies: object["anomalies"] as? [String] ?? [],
+            pendingScore: pendingScore,
+            pendingStatus: pendingStatus,
+            rejectedSources: rejectedSources,
+            advisories: advisoryNotes(issues, runStatus: status),
             rawOutput: output
         )
     }
@@ -642,20 +721,37 @@ struct FGIAutomationService {
         return outcome
     }
 
-    private static func failureCategory(code: String, httpStatus: Int?) -> String {
+    private static func failureCategory(code: String, httpStatus: Int?, collector: String) -> String {
         guard code == "collector_api_authorization_required" else {
             return FGIAutomationOutcome.statusName(code)
         }
+        let owner = rejectingSourceName(collector)
         return switch httpStatus {
-        case 400: "KRX 요청 오류(HTTP 400)"
-        case 401: "KRX 인증키 거부(HTTP 401)"
-        case 403: "KRX 접근 거부(HTTP 403)"
+        case 400: "\(owner) 요청 오류(HTTP 400)"
+        case 401: owner == "KRX" ? "KRX 인증키 거부(HTTP 401)" : "\(owner) 자격증명 거부(HTTP 401)"
+        case 403: "\(owner) 접근 거부(HTTP 403)"
         default: FGIAutomationOutcome.statusName(code)
         }
     }
 
+    /// 거부한 곳의 이름. 증권사 보조 자료원도 KRX와 같은 코드로 거부를 돌려주므로,
+    /// 수집기 이름으로 갈라 두지 않으면 증권사의 403이 KRX 것으로 적힌다.
+    private static func rejectingSourceName(_ collector: String) -> String {
+        switch collector {
+        case "toss_brokerage", "토스증권": "토스증권"
+        case "namuh_brokerage", "나무증권": "나무증권"
+        default: "KRX"
+        }
+    }
+
+    static func isBrokerageSourceName(_ name: String) -> Bool {
+        ["토스증권", "나무증권"].contains(name)
+    }
+
     private static func collectorName(_ collector: String) -> String {
         switch collector {
+        case "toss_brokerage": "토스증권"
+        case "namuh_brokerage": "나무증권"
         case "krx_index": "KOSPI·KOSPI200"
         case "krx_stock": "KOSPI 종목"
         case "krx_derivatives": "KOSPI200 옵션"
@@ -678,6 +774,35 @@ struct FGIAutomationService {
         case "drv/opt_bydd_trd": "옵션 일별매매정보 (주식옵션外)"
         case "idx/drvprod_dd_trd": "파생상품지수 시세정보"
         case "idx/bon_dd_trd": "채권지수 시세정보"
+        default: nil
+        }
+    }
+
+    /// Advisory issues rendered for the app: the exchange-side field name, and a
+    /// tag saying which of the three kinds it is. Folding all three into
+    /// "이상치" made a field that is merely unpublished read as bad data.
+    private static func advisoryNotes(
+        _ issues: [[String: Any]], runStatus: String
+    ) -> [String] {
+        issues.compactMap { issue in
+            guard let label = advisoryLabel(issue["status"] as? String ?? "", runStatus: runStatus) else {
+                return nil
+            }
+            let field = (issue["field"] as? String).map(fieldName) ?? "전체"
+            let message = issue["message"] as? String ?? ""
+            return message.isEmpty ? "\(label) · \(field)" : "\(label) · \(field): \(message)"
+        }
+    }
+
+    private static func advisoryLabel(_ issueStatus: String, runStatus: String) -> String? {
+        let provisionalRun = ["provisional_close", "intraday_provisional", "provisional_intraday"]
+            .contains(runStatus)
+        return switch issueStatus {
+        case "provisional_intraday", "provisional_close": "잠정"
+        // 마감 뒤에도 비어 있으면 그것은 진짜 결측이다. 공개 전이라는 말은
+        // 아직 공개될 시각이 남았을 때만 사실이다.
+        case "missing": provisionalRun ? "미공개" : "결측"
+        case "manual_review": "이상치"
         default: nil
         }
     }

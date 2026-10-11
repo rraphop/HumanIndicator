@@ -3,6 +3,8 @@ DerivedData/
 .build/
 build/
 dist/
+__pycache__/
+*.py[cod]
 xcuserdata/
 *.xcuserstate
 *.xccheckout

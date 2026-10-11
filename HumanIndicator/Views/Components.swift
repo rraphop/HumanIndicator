@@ -3,12 +3,43 @@ import Charts
 import AppKit
 
 struct StatusBanner: View {
+    /// 세 단계. 붉은색은 사용자가 손을 써야 하는 고장에만 쓴다. 아직 오지 않은
+    /// 자료를 기다리는 것처럼 잘못된 것이 없는 사정은 주황색 고지로 전한다.
+    enum Severity {
+        case success, notice, error
+
+        var tint: Color {
+            switch self {
+            case .success: .green
+            case .notice: .orange
+            case .error: .red
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .success: "checkmark.circle.fill"
+            case .notice: "clock.badge.exclamationmark.fill"
+            case .error: "xmark.octagon.fill"
+            }
+        }
+    }
+
     let message: String
-    let isError: Bool
+    let severity: Severity
+
+    init(message: String, severity: Severity) {
+        self.message = message
+        self.severity = severity
+    }
+
+    init(message: String, isError: Bool) {
+        self.init(message: message, severity: isError ? .error : .success)
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: isError ? "xmark.octagon.fill" : "checkmark.circle.fill")
+            Image(systemName: severity.icon)
                 .padding(.top, 1)
             Text(message)
                 .font(.callout)
@@ -16,10 +47,34 @@ struct StatusBanner: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
-        .foregroundStyle(isError ? .red : .green)
+        .foregroundStyle(severity.tint)
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background((isError ? Color.red : Color.green).opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+        .background(severity.tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// 실패도 성공도 아닌 고지. 자료가 모자라 값을 만들지 못했을 때처럼,
+/// 잘못된 것은 없지만 사용자가 알아야 하는 사정을 전한다.
+struct NoticeBanner: View {
+    let message: String
+    var icon = "info.circle.fill"
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon)
+                .padding(.top, 1)
+            Text(message)
+                .font(.callout)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(.orange)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .combine)
     }
 }
@@ -215,6 +270,28 @@ struct ChartDateTooltip: View {
                 .stroke(.separator.opacity(0.45), lineWidth: 1)
         }
         .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+    }
+}
+
+/// 날짜 오름차순 계열에서 전체 순회 없이 표시 구간만 찾는다.
+enum ChartDateWindow {
+    static func slice<T>(_ values: [T], key: KeyPath<T, Date>, in range: ClosedRange<Date>,
+                         neighbors: Int = 0) -> ArraySlice<T> {
+        func bound(_ date: Date, after: Bool) -> Int {
+            var low = 0
+            var high = values.count
+            while low < high {
+                let mid = (low + high) / 2
+                let value = values[mid][keyPath: key]
+                if value < date || (after && value == date) { low = mid + 1 }
+                else { high = mid }
+            }
+            return low
+        }
+        let padding = max(0, neighbors)
+        let start = max(0, bound(range.lowerBound, after: false) - padding)
+        let end = min(values.count, bound(range.upperBound, after: true) + padding)
+        return values[start..<end]
     }
 }
 

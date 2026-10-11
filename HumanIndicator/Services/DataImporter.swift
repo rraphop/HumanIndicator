@@ -12,6 +12,7 @@ enum DataImportError: LocalizedError {
     case unsupportedFormat(String)
     case unreadableData
     case missingRecords
+    case duplicateColumn(String)
     case invalidDate
     case sqlite(String)
 
@@ -20,6 +21,7 @@ enum DataImportError: LocalizedError {
         case .unsupportedFormat(let ext): "지원하지 않는 형식입니다: \(ext)"
         case .unreadableData: "파일을 읽을 수 없습니다."
         case .missingRecords: "날짜와 지표 값 또는 게시물 본문이 있는 행을 찾지 못했습니다."
+        case .duplicateColumn(let name): "같은 의미의 열이 중복되어 있습니다: \(name)"
         case .invalidDate: "날짜 형식을 해석할 수 없습니다."
         case .sqlite(let message): "SQLite 읽기 실패: \(message)"
         }
@@ -84,9 +86,7 @@ struct DataImporter {
         } else {
             throw DataImportError.missingRecords
         }
-        let normalized = rows.map { dictionary in
-            Dictionary(uniqueKeysWithValues: dictionary.map { (normalize($0.key), $0.value) })
-        }
+        let normalized = try rows.map(normalizedRow)
         let records = try records(from: normalized, defaultSource: sourceLabel)
         guard !records.isEmpty else { throw DataImportError.missingRecords }
         return ImportResult(
@@ -115,9 +115,7 @@ struct DataImporter {
         for table in tables {
             let escaped = table.replacingOccurrences(of: "\"", with: "\"\"")
             let rows = try query(database, sql: "SELECT * FROM \"\(escaped)\"")
-            let normalized = rows.map { row in
-                Dictionary(uniqueKeysWithValues: row.map { (normalize($0.key), $0.value) })
-            }
+            let normalized = try rows.map(normalizedRow)
             if let records = try? records(from: normalized, defaultSource: "SQLite · \(table)"), !records.isEmpty {
                 allRecords.append(contentsOf: records)
                 allRawInputs.append(contentsOf: v21Inputs(from: normalized))
@@ -302,7 +300,15 @@ struct DataImporter {
             return nil
         }
         if ["final", "확정", "확정치"].contains(raw) { return .final }
-        if ["provisional_intraday", "intraday", "장중잠정", "장중잠정치"].contains(raw) { return .provisionalIntraday }
+        if ["intraday_provisional", "장중_잠정", "장중 잠정치"].contains(raw) {
+            return .intradayProvisional
+        }
+        if ["provisional_close", "장종료후잠정", "장 종료 후 잠정치"].contains(raw) {
+            return .provisionalClose
+        }
+        if ["provisional_intraday", "intraday", "장중잠정", "장중잠정치"].contains(raw) {
+            return .provisionalIntraday
+        }
         if ["provisional_missing_data", "provisional", "preliminary", "잠정", "잠정치", "결측잠정"].contains(raw) {
             return .provisionalMissingData
         }
@@ -347,6 +353,16 @@ struct DataImporter {
         let hasNickname = rows.contains { string($0, aliases: ["nickname", "author", "user", "닉네임", "작성자"]) != nil }
         guard hasContent || hasNickname else { return [] }
         return ["게시물 원문과 작성자 정보는 저장하지 않고 집계 후 폐기했습니다."]
+    }
+
+    private func normalizedRow(_ row: [String: Any]) throws -> [String: Any] {
+        var result: [String: Any] = [:]
+        for key in row.keys.sorted() {
+            let name = normalize(key)
+            guard result[name] == nil else { throw DataImportError.duplicateColumn(name) }
+            result[name] = row[key]
+        }
+        return result
     }
 
     private func normalize(_ value: String) -> String {

@@ -212,8 +212,11 @@ enum FearGreedCalculationStatus: String, Codable {
 /// 당일 원자료를 보조로 받아올 증권사.
 ///
 /// KRX가 아직 공개하지 않은 당일 값을 메워 잠정치를 만드는 용도이며, KRX를
-/// 대체하지 않는다. 지금 실제로 연동되는 곳은 토스증권뿐이고 나머지는 목록에만
+/// 대체하지 않는다. 지금 연동된 곳은 토스증권과 나무증권이고 나머지는 목록에만
 /// 두어, 각 사의 API가 열리면 이 자리에 붙이면 되도록 했다.
+///
+/// 자격증명은 증권사마다 따로 저장되고, 저장해 둔 곳은 모두 계산에 참여한다.
+/// 여기서 고른 곳은 같은 항목이 겹칠 때 남는 쪽이다.
 enum BrokerageProvider: String, CaseIterable, Identifiable, Codable {
     case toss
     case namuh
@@ -244,7 +247,7 @@ enum BrokerageProvider: String, CaseIterable, Identifiable, Codable {
     }
 
     /// 실제 수집기가 붙어 있는지. 목록에만 있는 곳은 선택해도 동작하지 않는다.
-    var isAvailable: Bool { self == .toss }
+    var isAvailable: Bool { self == .toss || self == .namuh }
 
     var menuTitle: String {
         isAvailable ? displayName : "\(displayName) (추가예정)"
@@ -253,10 +256,58 @@ enum BrokerageProvider: String, CaseIterable, Identifiable, Codable {
     /// 각 사의 자격증명은 Keychain에 별도 계정으로 보관한다.
     var keychainAccount: String { "brokerage-\(rawValue)-credential" }
 
+    /// 자격증명 두 칸의 이름. 증권사마다 부르는 이름이 다르다.
+    var identifierLabel: String {
+        switch self {
+        case .namuh: "AppKey"
+        default: "클라이언트 ID"
+        }
+    }
+
+    var secretLabel: String {
+        switch self {
+        case .namuh: "AppSecretKey"
+        default: "시크릿"
+        }
+    }
+
     var credentialPrompt: String {
         switch self {
         case .toss: "토스증권 Open API에서 발급받은 클라이언트 ID"
+        case .namuh: "NAMUH PLUG OpenAPI에서 발급받은 AppKey"
         default: "\(displayName) API가 공개되면 입력할 수 있습니다"
+        }
+    }
+
+    var secretPrompt: String {
+        switch self {
+        case .namuh: "발급받은 AppSecretKey"
+        default: "발급받은 시크릿"
+        }
+    }
+
+    /// 자식 프로세스에 자격증명을 넘길 때 쓰는 환경변수 이름.
+    var credentialEnvironmentKeys: (identifier: String, secret: String)? {
+        switch self {
+        case .toss: ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET")
+        case .namuh: ("NAMUH_APP_KEY", "NAMUH_APP_SECRET_KEY")
+        default: nil
+        }
+    }
+
+    /// 이 증권사가 당일 KOSPI 지수를 줄 수 있는지.
+    ///
+    /// 나무증권의 국내 시세는 모두 상장 종목 단위여서 지수 창구가 없다. 지수가
+    /// 없으면 S1이 비고, S5(VKOSPI)와 함께 핵심 두 개가 비어 잠정치 자체가
+    /// 만들어지지 않는다. 그래서 나무증권만 등록해서는 잠정치를 낼 수 없다.
+    var suppliesIndex: Bool { self == .toss }
+
+    /// 이 증권사가 메울 수 있는 구성요소를 사람이 읽는 말로.
+    var coverageSummary: String {
+        switch self {
+        case .toss: "S1 지수 · S2 신고가/신저가 · S3 등락 종목수 · S7 국채 3년 수익률"
+        case .namuh: "S2 신고가/신저가 · S3 등락 종목수 · S7 국채 3년 수익률"
+        default: ""
         }
     }
 }
@@ -332,9 +383,18 @@ final class MarketSnapshot: Identifiable {
     var sourceMetricsData: Data
     var hourlyMetricsData: Data
     var componentMetricsData: Data
+    /// 출처 수는 자료 충족 판정에 쓰이고, 그 판정은 화면이 다시 그려질 때마다
+    /// 이력 전체를 훑는다. BLOB을 그때마다 다시 해석하지 않도록 여기 들고 있는다.
+    private(set) var sourceCount: Int
     var fearGreedStatus: FearGreedCalculationStatus?
     var fearGreedCalculatedAt: Date?
     var fearGreedDataCutoffAt: Date?
+
+    /// 화면에 표시할 지수의 실제 자료 기준시각.
+    /// 장중은 계산 당시 시각, 장 종료 후·확정치는 해당 세션 종가 시각이다.
+    var fearGreedReferenceAt: Date {
+        fearGreedDataCutoffAt ?? fearGreedCalculatedAt ?? timestamp
+    }
 
     init(record: ImportedRecord) {
         timestamp = record.timestamp
@@ -355,11 +415,40 @@ final class MarketSnapshot: Identifiable {
         importedAt = .now
         keywordMetricsData = Self.encode(record.keywords ?? [])
         sourceMetricsData = Self.encode(record.sources ?? [])
+        sourceCount = record.sources?.count ?? 0
         hourlyMetricsData = Self.encode(record.hourly ?? [])
         componentMetricsData = Self.encode(record.components ?? [])
         fearGreedStatus = record.fearGreedStatus
         fearGreedCalculatedAt = record.fearGreedCalculatedAt
         fearGreedDataCutoffAt = record.fearGreedDataCutoffAt
+    }
+
+    /// 저장 트랜잭션은 화면에 공개된 객체를 수정하지 않는다.
+    init(copying other: MarketSnapshot) {
+        dayKey = other.dayKey
+        timestamp = other.timestamp
+        humanRawScore = other.humanRawScore
+        humanScore = other.humanScore
+        confidence = other.confidence
+        fearGreedScore = other.fearGreedScore
+        kospiOpen = other.kospiOpen
+        kospiHigh = other.kospiHigh
+        kospiLow = other.kospiLow
+        kospiClose = other.kospiClose
+        postCount = other.postCount
+        positiveRatio = other.positiveRatio
+        neutralRatio = other.neutralRatio
+        negativeRatio = other.negativeRatio
+        dataSource = other.dataSource
+        importedAt = other.importedAt
+        keywordMetricsData = other.keywordMetricsData
+        sourceMetricsData = other.sourceMetricsData
+        hourlyMetricsData = other.hourlyMetricsData
+        componentMetricsData = other.componentMetricsData
+        sourceCount = other.sourceCount
+        fearGreedStatus = other.fearGreedStatus
+        fearGreedCalculatedAt = other.fearGreedCalculatedAt
+        fearGreedDataCutoffAt = other.fearGreedDataCutoffAt
     }
 
     func merge(_ record: ImportedRecord) {
@@ -400,12 +489,15 @@ final class MarketSnapshot: Identifiable {
             self.dataSource = AppLabelSanitizer.removingLegacyFormulaVersion(from: dataSource)
         }
         if let values = record.keywords { keywordMetricsData = Self.encode(values) }
-        if let values = record.sources { sourceMetricsData = Self.encode(values) }
+        if let values = record.sources {
+            sourceMetricsData = Self.encode(values)
+            sourceCount = values.count
+        }
         if let values = record.hourly { hourlyMetricsData = Self.encode(values) }
-        if let values = record.components {
+        if let values = record.components, !(hasAuthoritativeFearGreed && incomingHasNoAuthoritativeScore) {
             // Older CSV/JSON exports did not carry per-component provenance. Preserve
             // any known source date/source when those rows are imported again.
-            let existingByName = Dictionary(uniqueKeysWithValues: components.map { ($0.name, $0) })
+            let existingByName = Dictionary(components.map { ($0.name, $0) }, uniquingKeysWith: { _, last in last })
             let enriched = values.map { value in
                 guard let existing = existingByName[value.name] else { return value }
                 var copy = value

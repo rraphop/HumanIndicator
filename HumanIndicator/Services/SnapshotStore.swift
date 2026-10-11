@@ -101,10 +101,15 @@ enum AppSupportDirectory {
 @MainActor
 final class SnapshotStore: ObservableObject {
     @Published private(set) var snapshots: [MarketSnapshot] = []
+    /// 단계별 마지막 산출값. 장중 값은 장 종료 후·확정값과 별도 행에 남아
+    /// 다음 거래일 장중 계산이 들어올 때만 교체된다.
+    @Published private(set) var fearGreedStageSnapshots: [FearGreedStage: MarketSnapshot] = [:]
     @Published private(set) var errorMessage: String?
     @Published private(set) var rawStoredDays = 0
     @Published private(set) var rawMissingOptionDays = 0
 
+    private(set) var snapshotRevision: UInt64 = 0
+    private var lastDataVersion: Int32?
     private var database: OpaquePointer?
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private var externalRefreshTimer: Timer?
@@ -121,7 +126,7 @@ final class SnapshotStore: ObservableObject {
             try reload()
             externalRefreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    try? self?.reload()
+                    try? self?.reload(force: false)
                 }
             }
         } catch {
@@ -137,19 +142,24 @@ final class SnapshotStore: ObservableObject {
     @discardableResult
     func upsert(_ records: [ImportedRecord]) throws -> Int {
         guard database != nil else { throw SnapshotStoreError.unavailable }
-        var byKey = Dictionary(uniqueKeysWithValues: snapshots.map { ($0.dayKey, $0) })
         try execute("BEGIN IMMEDIATE")
         do {
+            // 잠금 이후 최신 DB 값을 읽어 외부 계산기의 갱신을 보존한다.
+            var byKey = Dictionary(uniqueKeysWithValues: try loadSnapshots().map { ($0.dayKey, $0) })
             for record in records {
                 let key = DateKey.make(record.timestamp)
+                if record.fearGreedScore != nil, record.fearGreedStatus != nil {
+                    try writeStage(MarketSnapshot(record: record))
+                }
                 let snapshot: MarketSnapshot
                 if let existing = byKey[key] {
-                    existing.merge(record)
-                    snapshot = existing
+                    snapshot = MarketSnapshot(copying: existing)
+                    snapshot.merge(record)
                 } else {
                     snapshot = MarketSnapshot(record: record)
                     byKey[key] = snapshot
                 }
+                byKey[key] = snapshot
                 try write(snapshot)
             }
             try execute("COMMIT")
@@ -302,6 +312,20 @@ final class SnapshotStore: ObservableObject {
             data_source TEXT NOT NULL,
             data_cutoff_at REAL,
             imported_at REAL NOT NULL
+        )
+        """)
+        try execute("""
+        CREATE TABLE IF NOT EXISTS fear_greed_stage_snapshots (
+            stage TEXT PRIMARY KEY NOT NULL,
+            day_key TEXT NOT NULL,
+            timestamp REAL NOT NULL,
+            fear_greed_score REAL NOT NULL,
+            fear_greed_status TEXT NOT NULL,
+            calculated_at REAL,
+            data_cutoff_at REAL,
+            data_source TEXT NOT NULL,
+            imported_at REAL NOT NULL,
+            component_metrics BLOB NOT NULL
         )
         """)
         try addColumnIfNeeded("kospi_open", declaration: "REAL")
@@ -468,6 +492,47 @@ final class SnapshotStore: ObservableObject {
         }
     }
 
+    private func writeStage(_ snapshot: MarketSnapshot) throws {
+        guard let database,
+              let score = snapshot.fearGreedScore,
+              let status = snapshot.fearGreedStatus else { return }
+        let sql = """
+        INSERT INTO fear_greed_stage_snapshots (
+            stage, day_key, timestamp, fear_greed_score, fear_greed_status,
+            calculated_at, data_cutoff_at, data_source, imported_at, component_metrics
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(stage) DO UPDATE SET
+            day_key=excluded.day_key, timestamp=excluded.timestamp,
+            fear_greed_score=excluded.fear_greed_score,
+            fear_greed_status=excluded.fear_greed_status,
+            calculated_at=excluded.calculated_at, data_cutoff_at=excluded.data_cutoff_at,
+            data_source=excluded.data_source, imported_at=excluded.imported_at,
+            component_metrics=excluded.component_metrics
+        WHERE excluded.day_key > fear_greed_stage_snapshots.day_key
+           OR (excluded.day_key = fear_greed_stage_snapshots.day_key
+               AND COALESCE(excluded.calculated_at, 0)
+                   > COALESCE(fear_greed_stage_snapshots.calculated_at, 0))
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw SnapshotStoreError.sqlite(String(cString: sqlite3_errmsg(database)))
+        }
+        defer { sqlite3_finalize(statement) }
+        bind(status.stage.rawValue, at: 1, to: statement)
+        bind(snapshot.dayKey, at: 2, to: statement)
+        sqlite3_bind_double(statement, 3, snapshot.timestamp.timeIntervalSince1970)
+        sqlite3_bind_double(statement, 4, score)
+        bind(status.rawValue, at: 5, to: statement)
+        bind(snapshot.fearGreedCalculatedAt?.timeIntervalSince1970, at: 6, to: statement)
+        bind(snapshot.fearGreedDataCutoffAt?.timeIntervalSince1970, at: 7, to: statement)
+        bind(snapshot.dataSource, at: 8, to: statement)
+        sqlite3_bind_double(statement, 9, snapshot.importedAt.timeIntervalSince1970)
+        bind(snapshot.componentMetricsData, at: 10, to: statement)
+        guard sqlite3_step(statement) == SQLITE_DONE else {
+            throw SnapshotStoreError.sqlite(String(cString: sqlite3_errmsg(database)))
+        }
+    }
+
     private func writeRawInput(_ input: KOSPIFearGreedInput) throws {
         guard let database else { throw SnapshotStoreError.unavailable }
         let sql = """
@@ -587,7 +652,28 @@ final class SnapshotStore: ObservableObject {
         return values
     }
 
-    private func reload() throws {
+    private func reload(force: Bool = true) throws {
+        guard let database else { throw SnapshotStoreError.unavailable }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, "PRAGMA data_version", -1, &statement, nil) == SQLITE_OK,
+              let statement else { throw SnapshotStoreError.sqlite(String(cString: sqlite3_errmsg(database))) }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else {
+            throw SnapshotStoreError.sqlite(String(cString: sqlite3_errmsg(database)))
+        }
+        let version = sqlite3_column_int(statement, 0)
+        guard force || version != lastDataVersion else { return }
+        let values = try loadSnapshots()
+        if !Self.sameSnapshotStorage(values, snapshots) {
+            snapshotRevision &+= 1
+            snapshots = values
+        }
+        try reloadStageSnapshots()
+        try reloadRawStoreStatus()
+        lastDataVersion = version
+    }
+
+    private func loadSnapshots() throws -> [MarketSnapshot] {
         guard let database else { throw SnapshotStoreError.unavailable }
         let sql = """
         SELECT day_key, timestamp, human_raw_score, human_score, confidence, fear_greed_score,
@@ -627,8 +713,96 @@ final class SnapshotStore: ObservableObject {
             snapshot.importedAt = Date(timeIntervalSince1970: sqlite3_column_double(statement, 18))
             values.append(snapshot)
         }
-        snapshots = values
-        try reloadRawStoreStatus()
+        guard sqlite3_errcode(database) == SQLITE_OK || sqlite3_errcode(database) == SQLITE_DONE else {
+            throw SnapshotStoreError.sqlite(String(cString: sqlite3_errmsg(database)))
+        }
+        return values
+    }
+
+    private func reloadStageSnapshots() throws {
+        guard let database else { throw SnapshotStoreError.unavailable }
+        let sql = """
+        SELECT stage,day_key,timestamp,fear_greed_score,fear_greed_status,
+               calculated_at,data_cutoff_at,data_source,imported_at,component_metrics
+        FROM fear_greed_stage_snapshots
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw SnapshotStoreError.sqlite(String(cString: sqlite3_errmsg(database)))
+        }
+        defer { sqlite3_finalize(statement) }
+        var values: [FearGreedStage: MarketSnapshot] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let stageName = text(statement, 0),
+                  let stage = FearGreedStage(rawValue: stageName),
+                  let dayKey = text(statement, 1),
+                  let statusName = text(statement, 4),
+                  let status = FearGreedCalculationStatus(rawValue: statusName),
+                  let source = text(statement, 7) else { continue }
+            let record = ImportedRecord(
+                timestamp: Date(timeIntervalSince1970: sqlite3_column_double(statement, 2)),
+                humanRawScore: nil, humanScore: nil, confidence: nil,
+                fearGreedScore: sqlite3_column_double(statement, 3),
+                kospiOpen: nil, kospiHigh: nil, kospiLow: nil, kospiClose: nil,
+                postCount: nil, positiveRatio: nil, neutralRatio: nil, negativeRatio: nil,
+                dataSource: source, keywords: nil, sources: nil, hourly: nil,
+                components: decodeBlob(statement, 9, as: [ComponentMetric].self),
+                fearGreedStatus: status,
+                fearGreedCalculatedAt: optionalDouble(statement, 5).map(Date.init(timeIntervalSince1970:)),
+                fearGreedDataCutoffAt: optionalDouble(statement, 6).map(Date.init(timeIntervalSince1970:))
+            )
+            let snapshot = MarketSnapshot(record: record)
+            snapshot.dayKey = dayKey
+            snapshot.importedAt = Date(timeIntervalSince1970: sqlite3_column_double(statement, 8))
+            values[stage] = snapshot
+        }
+        if !Self.sameStageStorage(values, fearGreedStageSnapshots) {
+            fearGreedStageSnapshots = values
+        }
+    }
+
+    private static func sameStageStorage(
+        _ lhs: [FearGreedStage: MarketSnapshot],
+        _ rhs: [FearGreedStage: MarketSnapshot]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return lhs.allSatisfy { stage, snapshot in
+            rhs[stage].map { sameSnapshotStorage(snapshot, $0) } ?? false
+        }
+    }
+
+    private static func sameSnapshotStorage(
+        _ lhs: [MarketSnapshot],
+        _ rhs: [MarketSnapshot]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).allSatisfy(sameSnapshotStorage)
+    }
+
+    private static func sameSnapshotStorage(_ lhs: MarketSnapshot, _ rhs: MarketSnapshot) -> Bool {
+        lhs.dayKey == rhs.dayKey
+            && lhs.timestamp == rhs.timestamp
+            && lhs.humanRawScore == rhs.humanRawScore
+            && lhs.humanScore == rhs.humanScore
+            && lhs.confidence == rhs.confidence
+            && lhs.fearGreedScore == rhs.fearGreedScore
+            && lhs.fearGreedStatus == rhs.fearGreedStatus
+            && lhs.fearGreedCalculatedAt == rhs.fearGreedCalculatedAt
+            && lhs.fearGreedDataCutoffAt == rhs.fearGreedDataCutoffAt
+            && lhs.kospiOpen == rhs.kospiOpen
+            && lhs.kospiHigh == rhs.kospiHigh
+            && lhs.kospiLow == rhs.kospiLow
+            && lhs.kospiClose == rhs.kospiClose
+            && lhs.postCount == rhs.postCount
+            && lhs.positiveRatio == rhs.positiveRatio
+            && lhs.neutralRatio == rhs.neutralRatio
+            && lhs.negativeRatio == rhs.negativeRatio
+            && lhs.dataSource == rhs.dataSource
+            && lhs.importedAt == rhs.importedAt
+            && lhs.keywordMetricsData == rhs.keywordMetricsData
+            && lhs.sourceMetricsData == rhs.sourceMetricsData
+            && lhs.hourlyMetricsData == rhs.hourlyMetricsData
+            && lhs.componentMetricsData == rhs.componentMetricsData
     }
 
     private func reloadRawStoreStatus() throws {
@@ -650,8 +824,10 @@ final class SnapshotStore: ObservableObject {
         guard sqlite3_step(statement) == SQLITE_ROW else {
             throw SnapshotStoreError.sqlite(String(cString: sqlite3_errmsg(database)))
         }
-        rawStoredDays = Int(sqlite3_column_int64(statement, 0))
-        rawMissingOptionDays = Int(sqlite3_column_int64(statement, 1))
+        let storedDays = Int(sqlite3_column_int64(statement, 0))
+        let missingDays = Int(sqlite3_column_int64(statement, 1))
+        if rawStoredDays != storedDays { rawStoredDays = storedDays }
+        if rawMissingOptionDays != missingDays { rawMissingOptionDays = missingDays }
     }
 
     private func bind(_ value: String, at index: Int32, to statement: OpaquePointer) {

@@ -17,6 +17,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+# A validation run can execute this script directly from a read-only mounted
+# DMG. Never mirror the bundle tree as fake *.app cache folders in
+# ~/Library/Caches/com.apple.python.
+sys.dont_write_bytecode = True
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -32,6 +37,8 @@ from collectors.krx_vkopsi_collector import KRXVKOSPICollector
 from collectors.kospi_universe import KOSPIUniverseCache
 from collectors.playwright_fallback import KRXPlaywrightDownloadFallback
 from collectors.remote_raw_collector import RemoteRawCollector
+from collectors.namuh_client import NamuhPlugClient
+from collectors.namuh_collector import NamuhBrokerageCollector
 from collectors.toss_client import TossOpenAPIClient
 from collectors.toss_collector import TossBrokerageCollector
 from services.chart_refresher import ChartRefresher
@@ -68,6 +75,15 @@ ACTIVE_RUN_FILENAME = "kospi_fgi_v2_1_active_run.json"
 CATCH_UP_SUCCESS_STATUSES = frozenset({
     "final", "already_final", "provisional_close", "intraday_provisional",
     "carried_forward", "provisional_missing_data",
+})
+
+#: 오늘 잠정치 단계가 실제로 값을 만들어 낸 상태.
+TODAY_PROVISIONAL_VALUE_STATUSES = frozenset({"intraday_provisional", "provisional_close"})
+
+#: 값이 없어도 알릴 것이 없는 상태. 오늘이 이미 확정됐거나 휴장이면 잠정치는
+#: 애초에 만들 대상이 아니므로, 못 만들었다고 말할 일도 없다.
+TODAY_PROVISIONAL_QUIET_STATUSES = frozenset({
+    "already_final", "final", "carried_forward", "skipped", "not_trading_day",
 })
 
 
@@ -193,6 +209,44 @@ def app_database_has_final(app_database: Path | None, target_date: date) -> bool
             connection.close()
 
 
+#: 증권사 보조 자료원의 수집기 이름. 앱의 `BrokerageProvider` rawValue를 키로 쓴다.
+BROKERAGE_COLLECTOR_NAMES = {"toss": "toss_brokerage", "namuh": "namuh_brokerage"}
+
+
+def brokerage_collectors(data_dir: Path, *, intraday: bool) -> dict[str, Any]:
+    """자격증명이 있는 증권사마다 수집기 하나.
+
+    등록된 곳이 둘 이상이면 모두 돈다. 뒤에 도는 쪽이 같은 필드를 덮으므로,
+    `FGI_BROKERAGE_PRIORITY`가 가리키는 곳을 마지막에 두어 그곳의 값이 남게
+    한다. 앞선 곳이 실패하고 뒤가 성공하면 뒤의 값이, 뒤가 실패하면 앞의 값이
+    남는다 -- 값 없는 자리표시자는 이미 들어온 숫자를 지우지 않는다.
+
+    모집단과 52주 기준선은 이미 받아 둔 KRX 일별 응답에서 만든다. 증권사에는
+    오늘 값만 묻는다.
+    """
+
+    universe = KOSPIUniverseCache(data_dir / "krx-open-api-cache")
+    built: dict[str, Any] = {}
+
+    toss = TossOpenAPIClient(
+        os.environ.get("TOSS_CLIENT_ID", ""),
+        os.environ.get("TOSS_CLIENT_SECRET", ""),
+    )
+    if toss.is_configured:
+        built["toss"] = TossBrokerageCollector(toss, intraday=intraday, universe=universe)
+
+    namuh = NamuhPlugClient(
+        os.environ.get("NAMUH_APP_KEY", ""),
+        os.environ.get("NAMUH_APP_SECRET_KEY", ""),
+    )
+    if namuh.is_configured:
+        built["namuh"] = NamuhBrokerageCollector(namuh, intraday=intraday, universe=universe)
+
+    preferred = os.environ.get("FGI_BROKERAGE_PRIORITY", "").strip()
+    order = [key for key in built if key != preferred] + [key for key in built if key == preferred]
+    return {BROKERAGE_COLLECTOR_NAMES[key]: built[key] for key in order}
+
+
 def main() -> int:
     args = arguments()
     if args.self_check:
@@ -290,18 +344,7 @@ def main() -> int:
         }
         # 증권사 보조 자료원은 KRX가 아직 공개하지 않은 당일 값만 메운다. KRX
         # 수집기보다 뒤에 두어, 같은 필드에 KRX 확정값이 이미 있으면 그것이 남는다.
-        toss = TossOpenAPIClient(
-            os.environ.get("TOSS_CLIENT_ID", ""),
-            os.environ.get("TOSS_CLIENT_SECRET", ""),
-        )
-        if toss.is_configured:
-            # 모집단과 52주 기준선은 이미 받아 둔 KRX 일별 응답에서 만든다.
-            # 증권사에는 오늘 값만 묻는다.
-            collectors["toss_brokerage"] = TossBrokerageCollector(
-                toss,
-                intraday=args.intraday,
-                universe=KOSPIUniverseCache(args.data_dir / "krx-open-api-cache"),
-            )
+        collectors.update(brokerage_collectors(args.data_dir, intraday=args.intraday))
     app_db = discover_app_database(args.app_db)
     chart_refresher = ChartRefresher(writer, app_database_path=app_db)
     pipeline = DailyFGIPipeline(
@@ -381,6 +424,11 @@ def anomaly_messages(issues: Sequence[Mapping[str, Any]]) -> list[str]:
     ]
 
 
+#: 정규장 개장. 이 시각 전에는 오늘 세션에 체결된 값이 하나도 없으므로 장중
+#: 잠정치로 만들 것이 없다. 자정 넘어 돌린 계산이 개장 전 증권사 서버를 두드려
+#: 생긴 연결 실패를 "수집 중단"으로 알리던 원인이다.
+SESSION_OPEN_AT = clock_time(9, 0)
+
 #: 정규장 마감 15:30 뒤 증권사 일봉에 그날 종가가 실릴 때까지의 여유.
 #: 이 시각 전이면 현재가로 장중 잠정치를, 뒤면 종가로 장 종료 후 잠정치를 만든다.
 CLOSE_QUOTE_AVAILABLE_AT = clock_time(15, 40)
@@ -396,11 +444,14 @@ def today_provisional_request(
     없으면 채울 것이 없으므로 아무것도 하지 않는다.
     """
 
-    if "toss_brokerage" not in pipeline.collectors:
+    if not any(name in pipeline.collectors for name in BROKERAGE_COLLECTOR_NAMES.values()):
         return None
     now_kst = now.astimezone(SEOUL)
     today = now_kst.date()
     if not calendar.is_krx_trading_day(today, allow_unconfirmed_weekday=True):
+        return None
+    # 개장 전이면 오늘은 아직 계산할 대상이 아니다. 실패가 아니라 일정이다.
+    if now_kst.time() < SESSION_OPEN_AT:
         return None
     return today, now_kst.time() < CLOSE_QUOTE_AVAILABLE_AT
 
@@ -424,18 +475,53 @@ def run_today_provisional(
     label = "장중 잠정치" if intraday else "장 종료 후 잠정치"
     if day in writer.final_result_dates():
         return {"date": day.isoformat(), "stage": label, "status": "already_final"}
+    # 한 프로세스가 먼저 확정치 따라잡기를 하고 같은 수집기로 오늘 잠정치를
+    # 이어서 만든다. 수집기는 명령행의 --intraday 값으로 만들어졌으므로 일반
+    # 실행에서는 False인 채 남아 있다. 실제 실행 단계에 맞춰 여기서 전환해야
+    # 장중 현재가가 provisional_close로 잘못 기록되지 않는다.
+    for name in BROKERAGE_COLLECTOR_NAMES.values():
+        brokerage = pipeline.collectors.get(name)
+        if isinstance(brokerage, (TossBrokerageCollector, NamuhBrokerageCollector)):
+            brokerage.intraday = intraday
     progress.report(0.97, label, day.isoformat())
     try:
-        outcome = pipeline.run(day, now=now, force=True, intraday=intraday)
+        outcome = pipeline.run(
+            day, now=now, force=True,
+            intraday=intraday, provisional_close=not intraday,
+        )
     except (RuntimeError, CollectorError) as error:
         return {"date": day.isoformat(), "stage": label, "status": "blocked", "message": str(error)}
     return {
         "date": day.isoformat(),
         "stage": label,
         "status": outcome.status,
+        "attempt": outcome.attempt,
         "result": outcome.result.as_dict() if outcome.result else None,
         "failures": list(outcome.failures),
+        "validation_issues": list(outcome.validation_issues),
+        "anomalies": anomaly_messages(outcome.validation_issues),
     }
+
+
+def today_provisional_failures(provisional: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """오늘 잠정치가 실패한 이유들, 최소 한 줄은 있게.
+
+    `blocked`처럼 예외 한 줄만 남기고 끝난 경우에는 수집기별 실패 목록이 비어
+    있다. 그대로 내보내면 앱에는 상태 이름만 뜨고 이유가 없으므로, 그럴 때는
+    단계가 남긴 문구를 실패 한 건으로 만들어 준다.
+    """
+
+    failures = [dict(failure) for failure in provisional.get("failures", ())]
+    if failures:
+        return failures
+    stage = str(provisional.get("stage") or "오늘 잠정치")
+    message = str(provisional.get("message") or f"{stage}를 만들지 못했습니다.")
+    return [{
+        "code": str(provisional.get("status") or "calculation_blocked"),
+        "message": message,
+        "source": stage,
+        "collector": "fgi_calculator",
+    }]
 
 
 def select_target_date(now: datetime, calendar: TradingCalendar, *, krx_open_api: bool = False) -> date:
@@ -479,10 +565,47 @@ def run_catch_up(
         """
 
         if provisional_today is not None:
-            payload["provisional"] = run_today_provisional(
+            provisional = run_today_provisional(
                 pipeline, writer, provisional_today, now, progress=progress
             )
-            progress.report(1.0, "계산 완료", payload["provisional"]["date"])
+            payload["provisional"] = provisional
+            status = str(provisional.get("status", ""))
+            # 앱은 최상위 status를 읽는다. 확정 따라잡기 결과가 already_final이어도
+            # 이어서 만든 오늘 잠정치가 더 최신이므로 그 단계를 최상위 결과로
+            # 올려야 완료 문구도 현재 값과 일치한다.
+            if status in TODAY_PROVISIONAL_VALUE_STATUSES:
+                progress.report(1.0, "계산 완료", provisional["date"])
+                payload["previous_date"] = payload.get("date")
+                payload["previous_status"] = payload.get("status")
+                payload.update({
+                    "date": provisional["date"],
+                    "status": status,
+                    "attempt": provisional.get("attempt", 0),
+                    "result": provisional.get("result"),
+                    "failures": provisional.get("failures", []),
+                    "validation_issues": provisional.get("validation_issues", []),
+                    "anomalies": provisional.get("anomalies", []),
+                })
+            elif status not in TODAY_PROVISIONAL_QUIET_STATUSES:
+                # 실패한 단계도 같은 자리로 올라와야 한다. 여기 어제 확정 결과를
+                # 그대로 두면 오늘 값을 못 만든 이유가 통째로 사라져, 자료원이
+                # 거부당한 날과 오늘 계산할 것이 없던 날이 앱에서 똑같이
+                # "어제 확정값을 그대로 씁니다" 한 줄로 보인다.
+                progress.report(1.0, "오늘 잠정치 없음", provisional["date"])
+                payload["previous_date"] = payload.get("date")
+                payload["previous_status"] = payload.get("status")
+                payload.update({
+                    "date": provisional["date"],
+                    "status": status or "calculation_blocked",
+                    "attempt": provisional.get("attempt", 0),
+                    "result": None,
+                    "failures": today_provisional_failures(provisional),
+                    "validation_issues": provisional.get("validation_issues", []),
+                    "anomalies": provisional.get("anomalies", []),
+                })
+                code = 2
+            else:
+                progress.report(1.0, "계산 완료", provisional["date"])
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return code
 
@@ -524,6 +647,25 @@ def run_catch_up(
         # A source that goes down at the frontier must not discard the earlier
         # days we can already calculate from raw we hold.
         if not candidates and blocker is not None:
+            # KRX가 최신 세션을 아직 공개하지 않은 것은 고장이 아니라 일정이다.
+            # Open API는 기준일 다음 영업일에야 그 세션을 싣고, 그때까지 그 날은
+            # 증권사 자료로 만든 잠정치로 서 있다가 공개되면 확정치로 바뀐다.
+            # 이것을 수집 실패로 적는 바람에, 아무 문제 없는 날마다 붉은 경고가
+            # 떴다 -- 정작 그 날의 잠정치는 이미 계산돼 있는데도.
+            if blocker.code == "stale_source":
+                pending = writer.load_result(target_date)
+                progress.report(1.0, "KRX 확정자료 공개 전", target_date.isoformat())
+                return finish({
+                    "date": target_date.isoformat(),
+                    "status": "awaiting_krx_publication",
+                    "attempt": 0,
+                    "calculated_dates": [],
+                    "calculated_count": 0,
+                    "result": pending.as_dict() if pending is not None else None,
+                    "pending_status": pending.status if pending is not None else None,
+                    "failures": [],
+                    "validation_issues": [],
+                }, 0)
             progress.report(1.0, "누락 계산 중단", str(blocker))
             print(json.dumps({
                 "date": target_date.isoformat(),

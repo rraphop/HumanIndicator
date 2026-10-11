@@ -125,6 +125,7 @@ class RawDataValidator:
         previous_records: Sequence[CollectorRecord] = (),
         require_previous: bool = True,
         intraday: bool = False,
+        provisional_close: bool = False,
     ) -> ValidationResult:
         issues: list[ValidationIssue] = []
         by_field = self._by_field(records, target_date, issues)
@@ -135,19 +136,28 @@ class RawDataValidator:
 
         if target_date > now.astimezone(SEOUL).date():
             issues.append(ValidationIssue("validation_failed", None, "미래 날짜 원자료입니다.", {}))
-        # 장중 계산은 마감 전 현재가를 쓰는 것이 정의이므로, 거래일 확정과 18:05
-        # 게이트는 적용하지 않는다. 그 결과는 절대 final이 될 수 없다.
-        if intraday:
+        # 오늘의 두 잠정 단계는 KRX Open API가 그날 자료를 공개하기 전에 만든다.
+        # 장중은 현재가, 장 종료 후는 증권사 종가를 쓰므로 KRX 확정과 18:05
+        # 게이트를 적용하지 않는다. 둘 다 계산기가 절대 final로 올리지 않는다.
+        if intraday or provisional_close:
             pass
         elif not calendar.is_krx_trading_day(target_date):
             issues.append(ValidationIssue("validation_failed", "kospi_close", "대상일 KRX 거래일이 final KOSPI 종가로 확인되지 않았습니다.", {}))
         elif now.astimezone(SEOUL) < calendar.finalization_cutoff(target_date):
             issues.append(ValidationIssue("validation_failed", None, "거래일 18:05 KST 이전에는 final을 생성할 수 없습니다.", {}))
 
+        # 장중과 장 종료 직후에는 KRX가 그날 자료를 아직 아무것도 공개하지 않았다.
+        # 그때 빈 항목을 "필수 원자료가 없습니다"로 적으면 수집이 실패한 것처럼
+        # 읽히므로, 실제로 벌어진 일 -- 아직 공개 전 -- 을 그대로 적는다.
+        missing_message = (
+            "KRX가 아직 공개하지 않은 항목입니다."
+            if intraday or provisional_close
+            else "필수 원자료가 없습니다."
+        )
         for field in sorted(REQUIRED_FIELDS):
             record = by_field.get(field)
             if record is None:
-                issues.append(ValidationIssue("missing", field, "필수 원자료가 없습니다.", {}))
+                issues.append(ValidationIssue("missing", field, missing_message, {}))
             elif record.value is None:
                 # Collectors insert a nil placeholder with their concrete failure
                 # status.  Preserve that root cause instead of turning every
@@ -155,8 +165,8 @@ class RawDataValidator:
                 # Mid-session there is no root cause to preserve: the exchange
                 # publishes none of this until the close, so a live run treats an
                 # empty required field as the plain gap 12항 already covers.
-                status = "missing" if intraday else record.status if record.status != "final" else "missing"
-                message = "필수 원자료 수집에 실패했습니다." if status != "missing" else "필수 원자료가 없습니다."
+                status = "missing" if intraday or provisional_close else record.status if record.status != "final" else "missing"
+                message = "필수 원자료 수집에 실패했습니다." if status != "missing" else missing_message
                 issues.append(ValidationIssue(status, field, message, {}))
             elif record.status in PROVISIONAL_STATUSES:
                 issues.append(ValidationIssue(record.status, field, "거래소 확정값이 아닌 보조 자료원 값입니다.", {"source": record.source}))

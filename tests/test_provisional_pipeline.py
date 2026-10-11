@@ -109,6 +109,7 @@ class ProvisionalPipelineTests(unittest.TestCase):
             self.assertIsNotNone(outcome.result)
             assert outcome.result is not None
             self.assertEqual(outcome.result.status, "intraday_provisional")
+            self.assertEqual(outcome.result.data_cutoff_at, now)
             # S1·S2·S3는 당일 값, 나머지 넷은 전 거래일 점수를 이어받는다.
             self.assertEqual(set(outcome.result.carried_forward_codes), {"S4", "S5", "S6", "S7"})
             self.assertEqual(
@@ -165,9 +166,33 @@ class ProvisionalPipelineTests(unittest.TestCase):
 
             self.assertEqual(outcome.status, "provisional_close")
             assert outcome.result is not None
+            self.assertEqual(outcome.result.data_cutoff_at, datetime(2026, 8, 4, 15, 30, tzinfo=SEOUL))
             # 결측이 아니라 확정 아닌 자료를 쓴 것이므로 일곱 구성요소가 다 당일 값이다.
             self.assertEqual(outcome.result.carried_forward_codes, ())
             self.assertEqual(outcome.result.coverage, Decimal("100.0"))
+            self.assertEqual(writer.load_result(TARGET).status, "provisional_close")  # type: ignore[union-attr]
+
+    def test_post_close_carries_unpublished_krx_components_but_keeps_todays_close(self) -> None:
+        """당일 Open API가 비어도 종가 기반 S1~S3로 장 종료 후 잠정치를 만든다."""
+
+        now = datetime(2026, 8, 4, 18, 10, tzinfo=SEOUL)
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline, writer = self.make(directory, {
+                "krx_index": StubCollector(error=CollectorError("stale_source", "미공개", source="KRX")),
+                "krx_stock": StubCollector(error=CollectorError("stale_source", "미공개", source="KRX")),
+                "krx_derivatives": StubCollector(error=CollectorError("stale_source", "미공개", source="KRX")),
+                "krx_vkopsi": StubCollector(error=CollectorError("stale_source", "미공개", source="KRX")),
+                "bond_index": StubCollector(error=CollectorError("stale_source", "미공개", source="KRX")),
+                "toss_brokerage": StubCollector(self.records(BROKERAGE_FIELDS, "provisional_close", now)),
+            })
+
+            outcome = pipeline.run(TARGET, now=now, provisional_close=True)
+
+            self.assertEqual(outcome.status, "provisional_close")
+            self.assertIsNotNone(outcome.result)
+            assert outcome.result is not None
+            self.assertEqual(set(outcome.result.carried_forward_codes), {"S4", "S5", "S6", "S7"})
+            self.assertEqual(outcome.result.coverage, Decimal("42.9"))
             self.assertEqual(writer.load_result(TARGET).status, "provisional_close")  # type: ignore[union-attr]
 
     def test_a_failed_source_is_missing_not_corrupt(self) -> None:

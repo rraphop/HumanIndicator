@@ -9,7 +9,7 @@ private struct DashboardHoverPoint: Identifiable {
     var id: Date { date }
 }
 
-private struct DashboardTrendPoint: Identifiable {
+struct DashboardTrendPoint: Identifiable {
     let date: Date
     let value: Double
     var id: Date { date }
@@ -23,7 +23,9 @@ private struct DashboardTrendPoint: Identifiable {
 /// again for the headline figures, on every single mouse move. None of it can
 /// change while the data does not, so it is settled here instead and the view
 /// keeps it for as long as the snapshots are unchanged.
-private struct DashboardSeries {
+struct DashboardSeries {
+    static let trailingPadding: TimeInterval = 2 * 86_400
+
     let history: [MarketSnapshot]
     let humanPoints: [DashboardTrendPoint]
     let fearGreedPoints: [DashboardTrendPoint]
@@ -68,8 +70,7 @@ private struct DashboardSeries {
             return
         }
         // 최신 값이 프레임 가장자리에 붙지 않도록 오른쪽에 여백을 둔다.
-        let span = max(last.timeIntervalSince(first), 86_400)
-        self.domain = first...last.addingTimeInterval(min(max(span * 0.05, 86_400), 5 * 86_400))
+        self.domain = first...last.addingTimeInterval(Self.trailingPadding)
     }
 
     func snapshot(at date: Date) -> MarketSnapshot? { byDate[date] }
@@ -79,10 +80,11 @@ struct DashboardView: View {
     let snapshots: [MarketSnapshot]
     @EnvironmentObject private var viewModel: AppViewModel
     @EnvironmentObject private var store: SnapshotStore
-    @State private var hoveredTrendDate: Date?
-    @State private var trendScrollPosition = Date.distantPast
-    private static let trendWindow: TimeInterval = 30 * 86_400
-
+    // 자동계산은 공포·탐욕 계산도 함께 돌리므로 그 화면과 같은 설정을 읽는다.
+    @AppStorage("fgiUseRawAPI") private var useRawAPI = false
+    @AppStorage("fgiRawAPIEndpoint") private var rawAPIEndpoint = ""
+    @AppStorage("fgiEnablePlaywright") private var enablePlaywright = false
+    @AppStorage("fgiForceRecalculation") private var forceRecalculation = false
     /// 마우스를 움직여도 다시 만들지 않는다. 이 뷰가 다시 생성될 때만 바뀐다.
     private let series: DashboardSeries
 
@@ -119,7 +121,7 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 20) {
                 header
                 if let message = viewModel.statusMessage {
-                    StatusBanner(message: message, isError: viewModel.statusIsError)
+                    StatusBanner(message: message, severity: viewModel.statusSeverity)
                 }
                 if let notice = series.humanNotice {
                     NoticeBanner(message: notice, icon: "person.crop.circle.badge.questionmark")
@@ -185,12 +187,32 @@ struct DashboardView: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 8) {
-                Button("자동 갱신", systemImage: "globe.asia.australia.fill") {
-                    Task { await viewModel.refreshFromPublicWeb(into: store) }
+                Button("자동계산", systemImage: "arrow.triangle.2.circlepath") {
+                    Task {
+                        await viewModel.calculateAll(
+                            force: forceRecalculation,
+                            useRawAPI: useRawAPI,
+                            rawAPIEndpoint: rawAPIEndpoint,
+                            enablePlaywright: enablePlaywright,
+                            into: store
+                        )
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(viewModel.isWorking)
-                if viewModel.isWorking { ProgressView().controlSize(.small) }
+                .disabled(viewModel.isWorking || viewModel.isCalculatingFGI || viewModel.isCheckingKRXOpenAPI)
+                .help("인간지표 수집과 공포·탐욕 지수 계산을 함께 실행합니다.")
+                if viewModel.isCalculatingFGI {
+                    // 공포·탐욕 계산은 몇 분씩 걸린다. 무엇을 하는 중인지 보이지
+                    // 않으면 버튼이 멎은 것으로 읽힌다.
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Text(viewModel.fgiPhase).font(.caption.weight(.semibold)).lineLimit(1)
+                        ProgressView(value: viewModel.fgiProgress, total: 1)
+                            .progressViewStyle(.linear)
+                            .frame(width: 220)
+                    }
+                } else if viewModel.isWorking {
+                    ProgressView().controlSize(.small)
+                }
                 if let latest {
                     if IndicatorEngine.isDelayed(latest.timestamp) { DelayedBadge() }
                     Label(latest.timestamp.koreanTimestamp, systemImage: "arrow.clockwise")
@@ -203,10 +225,46 @@ struct DashboardView: View {
     }
 
     private var trendSection: some View {
-        // 전 기간을 담되 30일 창으로 보여 준다. 두 손가락 좌우 스크롤로 이동한다.
-        // 계열은 이미 만들어져 있고, 여기서는 마우스가 가리킨 하루만 찾는다.
-        let humanPoints = series.humanPoints
-        let fearGreedPoints = series.fearGreedPoints
+        DashboardTrendChart(series: series)
+    }
+}
+
+/// 스크롤과 호버는 이 뷰만 갱신하며 상단 카드와 데이터 준비를 다시 실행하지 않는다.
+struct DashboardTrendChart: View {
+    let series: DashboardSeries
+    @State private var hoveredTrendDate: Date?
+    @State private var trendScrollPosition: Date
+    @State private var dragStart: Date?
+    private static let trendWindow: TimeInterval = 30 * 86_400
+    // 최근 30일 데이터와 오른쪽 여백을 함께 화면에 표시한다.
+    private static let trendVisibleDuration = trendWindow + DashboardSeries.trailingPadding
+
+
+    init(series: DashboardSeries) {
+        self.series = series
+        _trendScrollPosition = State(initialValue: max(
+            series.domain.lowerBound,
+            series.domain.upperBound.addingTimeInterval(-Self.trendVisibleDuration)
+        ))
+    }
+
+    private var visibleDomain: ClosedRange<Date> {
+        let start = clamped(trendScrollPosition)
+        return start...start.addingTimeInterval(Self.trendVisibleDuration)
+    }
+
+    private func clamped(_ date: Date) -> Date {
+        let first = series.domain.lowerBound
+        let latest = max(first, series.domain.upperBound.addingTimeInterval(-Self.trendVisibleDuration))
+        return min(max(date, first), latest)
+    }
+
+    var body: some View {
+        // 화면 구간과 곡선 보간에 필요한 양옆 두 점만 그린다.
+        let domain = visibleDomain
+        let humanPoints = ChartDateWindow.slice(series.humanPoints, key: \.date, in: domain, neighbors: 2)
+        let fearGreedPoints = ChartDateWindow.slice(series.fearGreedPoints, key: \.date, in: domain, neighbors: 2)
+        let hoverDates = Array(ChartDateWindow.slice(series.hoverDates, key: \.self, in: domain))
         let hoveredPoint = hoveredTrendDate.flatMap(series.snapshot(at:)).flatMap(makeHoverPoint)
         return SectionCard("30일 추이", subtitle: "인간지표 최종 점수와 공포·탐욕 지수 · 두 손가락 좌우 스크롤로 이동") {
             GeometryReader { geometry in
@@ -244,13 +302,27 @@ struct DashboardView: View {
                 }
             }
             .chartForegroundStyleScale(["인간지표": Color.teal, "공포·탐욕": Color.orange])
-            .chartXScale(domain: series.domain)
+            .chartXScale(domain: domain)
+            .chartXAxis { AxisMarks(values: .stride(by: .day, count: 5)) }
+            .chartPlotStyle { $0.clipped() }
             .chartYScale(domain: 0...100)
             .chartYAxis { AxisMarks(position: .leading, values: [0, 20, 40, 50, 60, 80, 100]) }
-            .chartScrollableAxes(.horizontal)
-            .chartXVisibleDomain(length: Self.trendWindow)
-            .chartScrollPosition(x: $trendScrollPosition)
-            .chartDateHover(dates: series.hoverDates, selection: $hoveredTrendDate)
+            .chartDateHover(dates: hoverDates, selection: $hoveredTrendDate)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 3)
+                    .onChanged { value in
+                        if dragStart == nil {
+                            guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                            dragStart = clamped(trendScrollPosition)
+                        }
+                        guard let start = dragStart else { return }
+                        hoveredTrendDate = nil
+                        trendScrollPosition = clamped(start.addingTimeInterval(
+                            -Double(value.translation.width / max(geometry.size.width, 1)) * Self.trendVisibleDuration
+                        ))
+                    }
+                    .onEnded { _ in dragStart = nil }
+            )
             .background {
                 HorizontalScrollEventMonitor { delta in
                     scrollTrend(by: delta, plotWidth: geometry.size.width)
@@ -259,34 +331,31 @@ struct DashboardView: View {
             }
             .frame(height: 260)
         }
-        .onAppear { alignTrendToLatest() }
-    }
-
-    private func alignTrendToLatest() {
-        guard trendScrollPosition == .distantPast, let last = series.history.last?.timestamp,
-              let first = series.history.first?.timestamp else { return }
-        trendScrollPosition = max(first, last.addingTimeInterval(-Self.trendWindow))
+        .onChange(of: series.domain) { old, new in
+            let oldLatest = max(old.lowerBound, old.upperBound.addingTimeInterval(-Self.trendVisibleDuration))
+            let followedLatest = abs(trendScrollPosition.timeIntervalSince(oldLatest)) < 1
+            trendScrollPosition = clamped(followedLatest ? new.upperBound : trendScrollPosition)
+            hoveredTrendDate = nil
+        }
     }
 
     private func scrollTrend(by horizontalDelta: CGFloat, plotWidth: CGFloat) {
-        guard let first = series.history.first?.timestamp,
-              let last = series.history.last?.timestamp else { return }
-        let latestStart = max(first, last.addingTimeInterval(-Self.trendWindow))
-        guard first < latestStart else { return }
-        let shift = -Double(horizontalDelta / max(plotWidth, 1)) * Self.trendWindow
+        let shift = -Double(horizontalDelta / max(plotWidth, 1)) * Self.trendVisibleDuration
+        let next = clamped(trendScrollPosition.addingTimeInterval(shift))
+        guard next != trendScrollPosition else { return }
         hoveredTrendDate = nil
-        trendScrollPosition = min(max(trendScrollPosition.addingTimeInterval(shift), first), latestStart)
+        trendScrollPosition = next
     }
 
     private func makeHoverPoint(for snapshot: MarketSnapshot) -> DashboardHoverPoint? {
         var values: [ChartTooltipValue] = []
-        if let score = snapshot.humanScore {
+        if IndicatorEngine.humanDataStatus(for: snapshot).hasDisplayableScore, let score = snapshot.humanScore {
             values.append(ChartTooltipValue(name: "인간지표", value: score, color: .teal))
         }
         if let score = snapshot.fearGreedScore {
             values.append(ChartTooltipValue(name: "공포·탐욕", value: score, color: .orange))
         }
-        if let score = snapshot.humanScore {
+        if IndicatorEngine.humanDataStatus(for: snapshot).hasDisplayableScore, let score = snapshot.humanScore {
             return DashboardHoverPoint(date: snapshot.timestamp, value: score, color: .teal, tooltipValues: values)
         }
         if let score = snapshot.fearGreedScore {
