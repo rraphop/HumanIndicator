@@ -202,10 +202,39 @@ def read_error_body(error: urllib.error.HTTPError, *, limit: int = 400) -> str:
         return ""
 
 
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, newurl):
+        old, new = urllib.parse.urlsplit(request.full_url), urllib.parse.urlsplit(newurl)
+        if old.scheme == "https" and new.scheme != "https":
+            raise urllib.error.URLError("HTTPS 요청의 비보안 리디렉션을 거부했습니다.")
+        redirected = super().redirect_request(request, fp, code, message, headers, newurl)
+        if redirected is not None and (old.scheme, old.hostname, old.port) != (new.scheme, new.hostname, new.port):
+            for name in list(redirected.headers):
+                if any(part in name.lower() for part in ("authorization", "cookie", "token", "key", "secret")):
+                    redirected.remove_header(name)
+        return redirected
+
+
+def redacted_url(url: str) -> tuple[str, list[str]]:
+    parts = urllib.parse.urlsplit(url)
+    secrets = [value for value in (parts.username, parts.password) if value]
+    query = []
+    for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
+        if any(token in key.lower() for token in ("key", "token", "secret", "password")):
+            secrets.append(value); value = "REDACTED"
+        query.append((key, value))
+    path = parts.path.split("/")
+    if parts.hostname == "ecos.bok.or.kr" and len(path) > 3 and path[1] == "api":
+        secrets.append(path[3]); path[3] = "REDACTED"
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    return urllib.parse.urlunsplit((parts.scheme, netloc, "/".join(path), urllib.parse.urlencode(query), "")), secrets
+
+
 class HTTPTransport:
     def __init__(self, timeout: float = 30.0, user_agent: str = "HumanIndicator-KOSPI-FGI/2.1"):
         self.timeout = timeout
         self.user_agent = user_agent
+        self.opener = urllib.request.build_opener(SafeRedirectHandler())
 
     def request(
         self,
@@ -231,9 +260,19 @@ class HTTPTransport:
             body = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
             if not declared:
                 request_headers["Content-Type"] = "application/json"
+        safe_url, secrets = redacted_url(url)
+        secrets.extend(str(value) for key, value in request_headers.items()
+                       if any(token in key.lower() for token in ("authorization", "token", "key", "secret")))
+        def redact(value: str) -> str:
+            for secret in secrets:
+                if secret:
+                    value = value.replace(secret, "REDACTED")
+                    if secret.startswith("Bearer "):
+                        value = value.replace(secret[7:], "REDACTED")
+            return value
         request = urllib.request.Request(url, data=body, headers=request_headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self.opener.open(request, timeout=self.timeout) as response:
                 return response.read(), dict(response.headers.items()), response.geturl()
         except urllib.error.HTTPError as error:
             # 자료원이 거절 사유를 본문에 적어 보내는 경우가 많다. 그것을 버리면
@@ -241,16 +280,16 @@ class HTTPTransport:
             # 토스의 "IP address not allowed"가 그렇게 사라져 승인 문제로 오인됐다.
             raise CollectorError(
                 "collector_network_error",
-                f"공개 자료 요청 실패: {error}",
+                f"공개 자료 요청 실패: {redact(str(error))}",
                 source=urllib.parse.urlsplit(url).netloc,
-                details={"url": url, "http_status": error.code, "response_body": read_error_body(error)},
+                details={"url": safe_url, "http_status": error.code, "response_body": redact(read_error_body(error))},
             ) from error
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, socket.timeout) as error:
             raise CollectorError(
                 "collector_network_error",
-                f"공개 자료 요청 실패: {error}",
+                f"공개 자료 요청 실패: {redact(str(error))}",
                 source=urllib.parse.urlsplit(url).netloc,
-                details={"url": url, "exception_type": type(error).__name__},
+                details={"url": safe_url, "exception_type": type(error).__name__},
             ) from error
 
 

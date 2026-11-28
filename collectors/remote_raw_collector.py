@@ -13,6 +13,7 @@ from .base import (
     decimal_value,
     now_kst,
     parse_source_date,
+    redacted_url,
 )
 
 
@@ -31,6 +32,11 @@ class RemoteRawCollector:
         self.transport = transport or HTTPTransport()
         if not self.endpoint:
             raise ValueError("endpoint is required")
+        parts = urllib.parse.urlsplit(self.endpoint)
+        if not parts.hostname or parts.username or parts.password or (parts.scheme != "https" and not (
+            parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1", "::1"}
+        )):
+            raise ValueError("원자료 API는 HTTPS 주소가 필요합니다(로컬 테스트 서버 제외).")
 
     def collect(self, target_date: date, retrieved_at: datetime | None = None) -> CollectionBatch:
         retrieved_at = retrieved_at or now_kst()
@@ -60,6 +66,9 @@ class RemoteRawCollector:
             source_date = parse_source_date(row.get("date") or row.get("source_date"), source="RAW_API")
             if source_date != target_date:
                 continue
+            metadata = row.get("metadata") or {}
+            if not isinstance(metadata, Mapping):
+                raise CollectorError("collector_schema_changed", "원자료 metadata는 객체여야 합니다.", source="RAW_API")
             value = row.get("value")
             status = str(row.get("status") or "final")
             records.append(
@@ -68,11 +77,11 @@ class RemoteRawCollector:
                     field,
                     decimal_value(value, source="RAW_API", field_name=field) if value not in (None, "") else None,
                     str(row.get("source") or "USER_RAW_API"),
-                    str(row.get("source_url_or_dataset") or self.endpoint),
+                    redacted_url(str(row.get("source_url_or_dataset") or self.endpoint))[0],
                     retrieved_at,
                     status=status,
                     unit=str(row.get("unit")) if row.get("unit") else None,
-                    metadata={"api_source_date": source_date.isoformat(), "provider_metadata": row.get("metadata") or {}},
+                    metadata={**metadata, "api_source_date": source_date.isoformat()},
                 )
             )
         if not records:

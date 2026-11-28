@@ -17,7 +17,7 @@ class KRXPlaywrightDownloadFallback:
 
     def __init__(self, screen_config: Mapping[str, Mapping[str, Any]]) -> None:
         self.screen_config = {key: dict(value) for key, value in screen_config.items()}
-        default_profile = Path(__file__).resolve().parents[1] / "data" / "playwright_profile"
+        default_profile = Path.home() / "Library" / "Application Support" / "HumanIndicator" / "KOSPIFGI" / "playwright_profile"
         self.profile = Path(os.environ.get("KOSPI_FGI_PLAYWRIGHT_PROFILE", default_profile)).resolve()
 
     def __call__(self, dataset: str, params: Mapping[str, Any]) -> bytes:

@@ -42,7 +42,7 @@ enum SentimentAnalyzer {
         let grouped = Dictionary(grouping: posts) { DateKey.make($0.timestamp) }
         let orderedKeys = grouped.keys.sorted()
         var previousCounts: [String: Int] = [:]
-        var hasPreviousDay = false
+        var previousDay: Date?
 
         return orderedKeys.compactMap { key in
             guard let dayPosts = grouped[key], let timestamp = dayPosts.map(\.timestamp).max() else { return nil }
@@ -80,10 +80,12 @@ enum SentimentAnalyzer {
             let confidence = IndicatorEngine.clamped(min(70, log10(Double(count) + 1) * 25) + diversity + 10)
             let keywords = keywordWeights.keys.sorted().map { keyword in
                 KeywordMetric(keyword: keyword, count: keywordCounts[keyword, default: 0],
-                              previousCount: hasPreviousDay ? previousCounts[keyword, default: 0] : nil)
+                              previousCount: previousDay.map {
+                                  seoulCalendar.isDate($0, inSameDayAs: seoulCalendar.date(byAdding: .day, value: -1, to: timestamp)!)
+                              } == true ? previousCounts[keyword, default: 0] : nil)
             }
             previousCounts = keywordCounts
-            hasPreviousDay = true
+            previousDay = timestamp
             let sources = sourceWeights.map { source, values in
                 let average = values.reduce(0, +) / Double(values.count)
                 return SourceMetric(

@@ -59,6 +59,107 @@ final class IndicatorEngineTests: XCTestCase {
         }
     }
 
+    func testReviewRejectsNonfiniteCountsUnknownUnitsAndDuplicateCSV() throws {
+        for body in [
+            #"{"date":"2026-08-04","human_score":50,"post_count":"inf"}"#,
+            #"{"date":"2026-08-04","human_score":50,"post_count":1.5}"#,
+            #"{"date":"2026-08-04","kospi_close":3000,"government_bond_3y_yield_unit":"unknown"}"#
+        ] { XCTAssertThrowsError(try DataImporter().parseRemoteJSON(Data(body.utf8))) }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".csv")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("date,human_score,Human_Score\n2026-08-04,50,70\n".utf8).write(to: url)
+        XCTAssertThrowsError(try DataImporter().load(from: url))
+    }
+
+    @MainActor
+    func testReviewRawImportPreservesUnitsAndProtectsFinalFromIntraday() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".sqlite3")
+        defer { for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) } }
+        let store = SnapshotStore(databasePath: url.path)
+        func importRaw(_ body: String) throws {
+            let result = try DataImporter().parseRemoteJSON(Data(body.utf8))
+            _ = try store.upsertRawInputs(result.rawInputs)
+        }
+        try importRaw(#"{"date":"2026-08-04","kospi_close":3000,"government_bond_3y_yield":300,"government_bond_3y_yield_unit":"basis_point"}"#)
+        try importRaw(#"{"date":"2026-08-04","kospi_close":3000,"vkospi":20}"#)
+        try importRaw(#"{"date":"2026-08-04","kospi_close":2000,"is_intraday":true}"#)
+        try importRaw(#"{"date":"2026-08-04","kospi_close":2500,"status":"provisional_close"}"#)
+        var db: OpaquePointer?; XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT government_bond_3y_yield, government_bond_3y_yield_unit, kospi_close, is_intraday, is_provisional_close FROM kospi_fgi_raw_inputs", -1, &statement, nil), SQLITE_OK)
+        defer { sqlite3_finalize(statement) }
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_double(statement, 0), 3)
+        XCTAssertEqual(String(cString: sqlite3_column_text(statement, 1)), "percent")
+        XCTAssertEqual(sqlite3_column_double(statement, 2), 3000)
+        XCTAssertEqual(sqlite3_column_int(statement, 3), 0)
+        XCTAssertEqual(sqlite3_column_int(statement, 4), 0)
+    }
+
+    @MainActor
+    func testReviewFinalPartialImportDoesNotPromoteIntradayValues() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".sqlite3")
+        defer { for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) } }
+        let store = SnapshotStore(databasePath: url.path)
+        for body in [
+            #"{"date":"2026-08-04","kospi_close":2000,"vkospi":90,"is_intraday":true}"#,
+            #"{"date":"2026-08-04","kospi_close":3000,"new_high_count":10}"#
+        ] {
+            let result = try DataImporter().parseRemoteJSON(Data(body.utf8))
+            _ = try store.upsertRawInputs(result.rawInputs)
+        }
+        var db: OpaquePointer?; XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT kospi_close, vkospi, is_intraday FROM kospi_fgi_raw_inputs", -1, &statement, nil), SQLITE_OK)
+        defer { sqlite3_finalize(statement) }
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_double(statement, 0), 3000)
+        XCTAssertEqual(sqlite3_column_type(statement, 1), SQLITE_NULL)
+        XCTAssertEqual(sqlite3_column_int(statement, 2), 0)
+    }
+
+    @MainActor
+    func testReviewSameTimestampCorrectionUpdatesStageAndJSONRoundTrip() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".sqlite3")
+        defer { for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) } }
+        let store = SnapshotStore(databasePath: url.path)
+        var record = reviewRecord(score: 20)
+        record.fearGreedCalculatedAt = record.timestamp.addingTimeInterval(3600)
+        record.fearGreedDataCutoffAt = record.timestamp
+        try store.upsert([record])
+        record.fearGreedScore = 80
+        try store.upsert([record])
+        XCTAssertEqual(store.fearGreedStageSnapshots[.final]?.fearGreedScore, 80)
+        let data = ExportService.json(store.snapshots)
+        let imported = try XCTUnwrap(DataImporter().parseRemoteJSON(data).records.first)
+        XCTAssertEqual(imported.fearGreedCalculatedAt, record.fearGreedCalculatedAt)
+        XCTAssertEqual(imported.fearGreedDataCutoffAt, record.fearGreedDataCutoffAt)
+    }
+
+    func testReviewSentimentDoesNotCallAnOlderObservationYesterday() throws {
+        let first = try XCTUnwrap(DateParser.parse("2026-08-01 12:00"))
+        let last = try XCTUnwrap(DateParser.parse("2026-08-04 12:00"))
+        let records = SentimentAnalyzer.aggregate([
+            LocalPost(timestamp: first, source: "fixture", content: "매수"),
+            LocalPost(timestamp: last, source: "fixture", content: "매수")
+        ])
+        XCTAssertNil(records.last?.keywords?.first { $0.keyword == "매수" }?.previousCount)
+    }
+
+    func testReviewS7UsesPercentagePointsFromTheSpecificationExample() throws {
+        var inputs = makeV21Inputs(count: v21FullHistoryCount)
+        inputs.append(KOSPIFearGreedInput(timestamp: nextTradingDate(after: inputs.last!.timestamp),
+            kospiClose: 100, newHighCount: 20, newLowCount: 10, eligibleKospiCount: 800,
+            advances: 600, declines: 300, putOptionValue: 100, callOptionValue: 100, isOptionExpiration: false,
+            vkospi: 20, kospi200Close: 100, ktbTotalReturnIndex: 100,
+            governmentBond3YYield: 3.250, corporateAA3YYield: 3.950, corporateBBB3YYield: 9.800, isIntraday: false))
+        let result = try XCTUnwrap(KOSPIFearGreedEngine.calculate(inputs, now: calculationNow(after: inputs)).last)
+        let component = try XCTUnwrap(result.components.first { $0.name.hasPrefix("S7") })
+        XCTAssertEqual(try XCTUnwrap(component.rawValue), 3.275, accuracy: 0.000000001)
+    }
+
     private func reviewRecord(score: Double = 50) -> ImportedRecord {
         ImportedRecord(timestamp: Date(timeIntervalSince1970: 1_700_000_000),
                        humanRawScore: nil, humanScore: nil, confidence: nil, fearGreedScore: score,
@@ -306,9 +407,24 @@ final class IndicatorEngineTests: XCTestCase {
         )
         XCTAssertEqual(
             outcome.failureMessage,
-            "2026-08-21 자동 원자료 수집 중단 · 토스증권 접근이 거부되었습니다(HTTP 403). 아래 거부 사유를 보고 허용 IP 목록과 앱 승인 상태를 확인하세요 · 기존 확정값은 유지됩니다."
+            "2026-08-21 자동 원자료 수집 중단 · 토스증권 접근이 거부되었습니다(HTTP 403). 거부 사유: 토스증권 · IP address not allowed / access_denied. 허용 IP 목록과 앱 승인 상태를 확인하세요 · 기존 확정값은 유지됩니다."
         )
         XCTAssertFalse(outcome.succeeded)
+    }
+
+    func testBrokerageRejectionWithoutReasonDoesNotReferToAnInvisibleList() throws {
+        for reason in ["", "   "] {
+            let output: [String: Any] = [
+                "date": "2026-10-15", "status": "calculation_blocked",
+                "failures": [["collector": "toss_brokerage", "code": "collector_api_authorization_required",
+                              "details": ["http_status": 403, "server_reason": reason]]]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: output)
+            let outcome = try FGIAutomationService.parseOutcome(String(decoding: data, as: UTF8.self), fallbackError: "", exitCode: 2)
+            XCTAssertTrue(outcome.failureMessage.contains("서버가 상세 거부 사유를 제공하지 않았습니다."))
+            XCTAssertFalse(outcome.failureMessage.contains("아래"))
+            XCTAssertTrue(outcome.rejectionReasons.isEmpty)
+        }
     }
 
     /// KRX가 그 세션을 아직 싣지 않은 것은 고장이 아니라 일정이다. 붉은
@@ -446,7 +562,7 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertEqual(result.status, .final)
     }
 
-    func testV21ThreeMissingComponentsDoNotCreateIndex() throws {
+    func testV21ThreeMissingComponentsHoldPreviousIndex() throws {
         var inputs = makeV21Inputs(count: v21FullHistoryCount)
         let timestamp = nextTradingDate(after: inputs.last!.timestamp)
         inputs.append(KOSPIFearGreedInput(
@@ -459,12 +575,12 @@ final class IndicatorEngineTests: XCTestCase {
         ))
         let results = KOSPIFearGreedEngine.calculate(inputs, now: calculationNow(after: inputs))
         let current = try XCTUnwrap(results.last)
-        XCTAssertNil(current.score)
-        XCTAssertEqual(current.status, .provisionalMissingData)
+        XCTAssertEqual(current.score, results.dropLast().last?.score)
+        XCTAssertEqual(current.status, .carriedForward)
         XCTAssertEqual(current.missingComponentCount, 3)
     }
 
-    func testV21TwoMissingComponentsDoNotCreateScore() throws {
+    func testV21TwoMissingComponentsUsePreviousScoresProvisionally() throws {
         var inputs = makeV21Inputs(count: v21FullHistoryCount)
         inputs.append(KOSPIFearGreedInput(
             timestamp: nextTradingDate(after: inputs.last!.timestamp),
@@ -478,10 +594,10 @@ final class IndicatorEngineTests: XCTestCase {
         let result = try XCTUnwrap(
             KOSPIFearGreedEngine.calculate(inputs, now: calculationNow(after: inputs)).last
         )
-        XCTAssertEqual(result.status, .provisionalMissingData)
+        XCTAssertEqual(result.status, .provisionalClose)
         XCTAssertEqual(result.missingComponentCount, 2)
-        XCTAssertEqual(result.components.count, 5)
-        XCTAssertNil(result.score)
+        XCTAssertEqual(result.components.count, 7)
+        XCTAssertNotNil(result.score)
     }
 
     func testV21MissingS3MakesWholeIndexProvisional() throws {
@@ -498,13 +614,22 @@ final class IndicatorEngineTests: XCTestCase {
         let result = try XCTUnwrap(
             KOSPIFearGreedEngine.calculate(inputs, now: calculationNow(after: inputs)).last
         )
-        XCTAssertEqual(result.status, .provisionalMissingData)
+        XCTAssertEqual(result.status, .provisionalClose)
         XCTAssertEqual(result.missingComponentCount, 1)
-        XCTAssertNil(result.score)
+        XCTAssertNotNil(result.score)
     }
 
     func testV21GreedAndFearComponentDirections() throws {
         var inputs = makeV21Inputs(count: v21FullHistoryCount)
+        // Test raw component direction on Tuesday, not an expiry-outlier day.
+        while KOSPITradingSessionPolicy.calendar.component(.weekday, from: nextTradingDate(after: inputs.last!.timestamp)) != 3 {
+            let last = inputs.last!
+            inputs.append(KOSPIFearGreedInput(timestamp: nextTradingDate(after: last.timestamp),
+                kospiClose: 100, newHighCount: 20, newLowCount: 10, eligibleKospiCount: 800,
+                advances: 600, declines: 300, putOptionValue: 100, callOptionValue: 100, isOptionExpiration: false,
+                vkospi: 20, kospi200Close: 100, ktbTotalReturnIndex: 100, governmentBond3YYield: 3,
+                corporateAA3YYield: 4, corporateBBB3YYield: 6, isIntraday: false))
+        }
         let timestamp = nextTradingDate(after: inputs.last!.timestamp)
         inputs.append(KOSPIFearGreedInput(
             timestamp: timestamp, kospiClose: 200, newHighCount: 100, newLowCount: 0,
@@ -528,7 +653,7 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertEqual(result.components.last?.source, "한국은행")
     }
 
-    func testV21MissingKTBDoesNotSubstitutePreviousRawIndex() throws {
+    func testV21MissingKTBUsesRawCarryOnlyOnce() throws {
         var inputs = makeV21Inputs(count: v21FullHistoryCount)
         for _ in 0..<2 {
             let timestamp = nextTradingDate(after: inputs.last!.timestamp)
@@ -545,13 +670,13 @@ final class IndicatorEngineTests: XCTestCase {
         let results = KOSPIFearGreedEngine.calculate(inputs, now: calculationNow(after: inputs))
         let firstMissingDay = try XCTUnwrap(results.dropLast().last)
         let secondMissingDay = try XCTUnwrap(results.last)
-        XCTAssertNil(firstMissingDay.components.first { $0.name == "S6 안전자산 수요" })
-        XCTAssertNil(secondMissingDay.components.first { $0.name == "S6 안전자산 수요" })
-        XCTAssertNil(firstMissingDay.score)
-        XCTAssertNil(secondMissingDay.score)
+        XCTAssertTrue(firstMissingDay.components.first { $0.name.hasPrefix("S6") }?.note?.contains("원자료 1회") == true)
+        XCTAssertTrue(secondMissingDay.components.first { $0.name.hasPrefix("S6") }?.note?.contains("점수 유지") == true)
+        XCTAssertNotNil(firstMissingDay.score)
+        XCTAssertNotNil(secondMissingDay.score)
     }
 
-    func testV21MissingVKOSPIDoesNotCreateScoreOrRV20Substitution() throws {
+    func testV21MissingVKOSPIUsesRV20Provisionally() throws {
         var inputs = makeV21Inputs(count: v21FullHistoryCount)
         let timestamp = nextTradingDate(after: inputs.last!.timestamp)
         inputs.append(KOSPIFearGreedInput(
@@ -563,9 +688,9 @@ final class IndicatorEngineTests: XCTestCase {
             isIntraday: false
         ))
         let result = try XCTUnwrap(KOSPIFearGreedEngine.calculate(inputs, now: calculationNow(after: inputs)).last)
-        XCTAssertNil(result.components.first { $0.name == "S5 시장 변동성" })
-        XCTAssertNil(result.score)
-        XCTAssertEqual(result.status, .provisionalMissingData)
+        XCTAssertNotNil(result.components.first { $0.name == "S5 시장 변동성" })
+        XCTAssertNotNil(result.score)
+        XCTAssertEqual(result.status, .provisionalClose)
     }
 
     func testV21RawCSVIsCalculatedDuringImport() throws {
@@ -1021,7 +1146,7 @@ final class IndicatorEngineTests: XCTestCase {
     }
 
     @MainActor
-    func testMigrationRepairsAugustFourthInvalidBackupCalculationAsFinal() throws {
+    func testMigrationDoesNotRewriteHistoricalScoresWithoutRawRecalculation() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(UUID().uuidString).sqlite3")
         defer {
@@ -1062,19 +1187,12 @@ final class IndicatorEngineTests: XCTestCase {
 
         let store = SnapshotStore(databasePath: url.path)
         let restored = try XCTUnwrap(store.snapshots.first)
-        XCTAssertEqual(try XCTUnwrap(restored.fearGreedScore), 31.7, accuracy: 0.000_001)
+        XCTAssertEqual(try XCTUnwrap(restored.fearGreedScore), 43.9, accuracy: 0.000_001)
         XCTAssertEqual(restored.fearGreedStatus, .final)
-        XCTAssertEqual(restored.dataSource, "한국거래소 · 한국은행")
-        XCTAssertEqual(restored.components.map(\.name), [
-            "S1 시장 모멘텀", "S2 주가 강세", "S3 시장 폭", "S4 풋·콜 옵션 심리",
-            "S5 시장 변동성", "S6 안전자산 수요", "S7 신용위험 선호"
-        ])
-        XCTAssertEqual(restored.components.map(\.score), [53, 27, 94, 10, 5, 6, 27])
-        XCTAssertNotNil(restored.fearGreedCalculatedAt)
-        XCTAssertNotNil(restored.fearGreedDataCutoffAt)
-        XCTAssertTrue(restored.components.allSatisfy { $0.sourceDate == "2026-08-04" })
-        XCTAssertEqual(restored.components.prefix(6).compactMap(\.source), Array(repeating: "한국거래소", count: 6))
-        XCTAssertEqual(restored.components.last?.source, "한국은행")
+        XCTAssertTrue(restored.dataSource.contains("volume_PCR_backup"))
+        XCTAssertTrue(restored.components.isEmpty)
+        XCTAssertNil(restored.fearGreedCalculatedAt)
+        XCTAssertNil(restored.fearGreedDataCutoffAt)
     }
 
     func testFinalMergePreservesAuditMetadataMissingFromLaterImport() throws {
@@ -1430,6 +1548,103 @@ final class IndicatorEngineTests: XCTestCase {
             negativeRatio: nil, dataSource: source, keywords: nil, sources: nil,
             hourly: nil, components: nil, fearGreedStatus: status
         ))
+    }
+
+    // MARK: - 2026-11-28 앱 검토 회귀 테스트 (산식 무관)
+
+    @MainActor
+    func testReviewCarriedForwardAndMissingDataRunsAreSuccessfulResults() throws {
+        // 누락 거래일 계산·초기 구축은 마지막 날의 상태를 그대로 돌려준다.
+        // v2.1 12항의 전일 지수 유지는 정상 산출이므로 붉은 실패로 알리면 안 된다.
+        for status in ["carried_forward", "provisional_missing_data", "provisional_intraday"] {
+            let outcome = try FGIAutomationService.parseOutcome(
+                "{\"date\":\"2026-08-10\",\"status\":\"\(status)\",\"failures\":[]}",
+                fallbackError: "",
+                exitCode: 0
+            )
+            XCTAssertTrue(outcome.succeeded, status)
+            XCTAssertNotEqual(outcome.statusDisplayName, status, "상태 원문이 화면에 그대로 나오면 안 됩니다")
+        }
+        let held = try FGIAutomationService.parseOutcome(
+            "{\"date\":\"2026-08-10\",\"status\":\"carried_forward\"}", fallbackError: "", exitCode: 0
+        )
+        XCTAssertEqual(held.statusDisplayName, "전 거래일 지수 유지")
+        XCTAssertFalse(held.isProvisional)
+    }
+
+    func testReviewWorkerFailureMessageIsReadable() throws {
+        let output = """
+        {"date":"-","status":"worker_failed","message":"ValueError: bad value","failures":[],"validation_issues":[]}
+        """
+        let outcome = try FGIAutomationService.parseOutcome(output, fallbackError: "", exitCode: 2)
+        XCTAssertFalse(outcome.succeeded)
+        XCTAssertEqual(outcome.statusDisplayName, "작업기 실행 실패")
+        XCTAssertTrue(outcome.failedItems.contains("ValueError: bad value"))
+    }
+
+    func testReviewNonJSONTracebackIsShortenedToItsLastLine() {
+        let traceback = """
+        Traceback (most recent call last):
+          File "/x/run_kospi_fgi.py", line 10, in <module>
+            main()
+        ValueError: could not convert string to float: ''
+        """
+        XCTAssertThrowsError(try FGIAutomationService.parseOutcome("", fallbackError: traceback, exitCode: 1)) { error in
+            let message = error.localizedDescription
+            XCTAssertTrue(message.hasSuffix("ValueError: could not convert string to float: ''"), message)
+            XCTAssertFalse(message.contains("Traceback"))
+        }
+        let long = String(repeating: "가", count: 500)
+        XCTAssertLessThanOrEqual(FGIAutomationService.conciseProcessError(long).count, 301)
+        XCTAssertEqual(FGIAutomationService.conciseProcessError("  \n"), "출력이 비어 있습니다.")
+    }
+
+    @MainActor
+    func testReviewUnresolvedDayListIsAbbreviated() {
+        let days = (1...12).map { String(format: "2026-08-%02d", $0) }
+        XCTAssertEqual(
+            AppViewModel.abbreviatedDayList(days),
+            "2026-08-08, 2026-08-09, 2026-08-10, 2026-08-11, 2026-08-12 외 7일"
+        )
+        XCTAssertEqual(AppViewModel.abbreviatedDayList(["2026-08-02", "2026-08-01"]), "2026-08-01, 2026-08-02")
+    }
+
+    @MainActor
+    func testReviewComponentAnnotationRoundsInsteadOfTruncating() {
+        let metric = ComponentMetric(name: "S1 시장 모멘텀", score: 99.96, weight: 1.0 / 7.0)
+        XCTAssertEqual(FearGreedView.componentAnnotation(metric), "100.0점 · 가중치 14.3%")
+        XCTAssertEqual(FearGreedView.componentAnnotation(ComponentMetric(name: "x", score: 49.94)), "49.9점")
+    }
+
+    func testReviewCP949CSVFromKoreanExcelImports() throws {
+        let csv = "날짜,공포탐욕지수,코스피\n2026-08-04,42.5,3225.7\n"
+        let data = try XCTUnwrap(csv.data(using: DataImporter.koreanWindowsEncoding))
+        XCTAssertNil(String(data: data, encoding: .utf8), "전제: CP949 바이트는 UTF-8로 읽히지 않습니다")
+        XCTAssertEqual(DataImporter.decodeCSVText(data), csv)
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("review-cp949-\(UUID().uuidString).csv")
+        try data.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let record = try XCTUnwrap(DataImporter().load(from: url).records.first)
+        XCTAssertEqual(DateKey.make(record.timestamp), "2026-08-04")
+        XCTAssertEqual(record.fearGreedScore, 42.5)
+        XCTAssertEqual(record.kospiClose, 3225.7)
+    }
+
+    func testReviewDottedCompactAndIntegerDatesImport() throws {
+        XCTAssertEqual(DateParser.parse("2026.08.04").map(DateKey.make), "2026-08-04")
+        XCTAssertEqual(DateParser.parse("20260804").map(DateKey.make), "2026-08-04")
+        XCTAssertEqual(DateParser.parse(" 2026-08-04 ").map(DateKey.make), "2026-08-04")
+        XCTAssertNil(DateParser.parse("20261304"))
+
+        // SQLite·JSON의 정수 날짜를 1970년 기준 초로 읽지 않는다.
+        let json = "{\"records\":[{\"date\":20260804,\"fear_greed_score\":42}]}"
+        let record = try XCTUnwrap(DataImporter().parseRemoteJSON(Data(json.utf8)).records.first)
+        XCTAssertEqual(DateKey.make(record.timestamp), "2026-08-04")
+        // 실제 epoch 초는 그대로 읽는다.
+        let epoch = "{\"records\":[{\"date\":1785808800,\"fear_greed_score\":42}]}"
+        let epochRecord = try XCTUnwrap(DataImporter().parseRemoteJSON(Data(epoch.utf8)).records.first)
+        XCTAssertEqual(epochRecord.timestamp.timeIntervalSince1970, 1_785_808_800)
     }
 
     private func legacyWebRecord(date: Date, fearGreed: Double) -> ImportedRecord {

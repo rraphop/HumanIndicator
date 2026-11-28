@@ -100,7 +100,25 @@ class DailyFGIPipeline:
         self._report_progress(0.02, "거래일 확인", target_date.isoformat())
         now_kst = now.astimezone(SEOUL)
         existing_state = self._read_state().get(target_date.isoformat(), {})
-        if existing_state.get("last_status") == "final" and not force:
+        saved_result = self.writer.load_result(target_date)
+        if existing_state.get("last_status") == "final" and not force and saved_result is not None and saved_result.status == "final":
+            # A previous process may have saved CSV before failing to sync SQLite.
+            # The final itself is safe on disk, so a failed re-sync is reported
+            # the same way the calculation path reports it instead of escaping
+            # as an exception that hides which day was affected.
+            try:
+                self.chart_refresher.refresh(self.writer.load_raw_records())
+            except Exception as error:
+                failure = {"code": "chart_refresh_failed", "message": str(error), "source": "chart_refresher"}
+                self._report_progress(1.0, "그래프 갱신 실패", str(error))
+                return PipelineOutcome(
+                    target_date,
+                    "chart_refresh_failed",
+                    int(existing_state.get("attempts", 0)),
+                    saved_result,
+                    (failure,),
+                    (),
+                )
             self._report_progress(1.0, "계산 완료", "기존 확정값 사용")
             return PipelineOutcome(
                 target_date,

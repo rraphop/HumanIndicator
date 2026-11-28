@@ -69,8 +69,10 @@ class KRXStockCollector:
             self.designation_dataset, {"mktId": "STK", "trdDd": compact, "basDd": compact}
         )
         masters = self.parse_master(master_rows)
-        quotes = self.parse_quotes(quote_rows, target_date)
         designations = self.parse_designations(designation_rows)
+        excluded_codes = {code for code, master in masters.items() if self.static_exclusion_reason(master)}
+        excluded_codes.update(code for code, flags in designations.items() if flags["administrative"] or flags["suspended"])
+        quotes = self.parse_quotes(quote_rows, target_date, excluded_codes=excluded_codes)
 
         observations: list[StockObservation] = []
         excluded: dict[str, int] = {}
@@ -80,8 +82,12 @@ class KRXStockCollector:
             if reason:
                 excluded[reason] = excluded.get(reason, 0) + 1
                 continue
-            quote = quotes.get(code)
             flags = designations.get(code)
+            if flags and (flags["administrative"] or flags["suspended"]):
+                key = "administrative" if flags["administrative"] else "suspended"
+                excluded[key] = excluded.get(key, 0) + 1
+                continue
+            quote = quotes.get(code)
             if quote is None or flags is None:
                 raise CollectorError(
                     "collector_schema_changed",
@@ -174,13 +180,15 @@ class KRXStockCollector:
         return result
 
     @staticmethod
-    def parse_quotes(rows: Sequence[Mapping[str, Any]], target_date: date) -> dict[str, dict[str, Decimal]]:
+    def parse_quotes(rows: Sequence[Mapping[str, Any]], target_date: date, *, excluded_codes: set[str] | None = None) -> dict[str, dict[str, Decimal]]:
         result: dict[str, dict[str, Decimal]] = {}
         for row in rows:
             raw_date = first_value(row, ["TRD_DD", "BAS_DD", "거래일", "기준일자", "일자"])
             if raw_date is not None and parse_source_date(raw_date, source="KRX") != target_date:
                 continue
             code = str(first_value(row, ["ISU_SRT_CD", "ISU_CD", "종목코드"]) or "").strip()
+            if code in (excluded_codes or set()):
+                continue
             close_raw = first_value(row, ["TDD_CLSPRC", "종가", "close"])
             previous_raw = first_value(row, ["PREV_DD_CLSPRC", "전일종가", "previous_close"])
             change_raw = first_value(row, ["CMPPREVDD_PRC", "대비", "change"])

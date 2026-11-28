@@ -92,8 +92,8 @@ class ProvisionalPipelineTests(unittest.TestCase):
             for field in fields
         ]
 
-    def test_intraday_run_publishes_a_moving_provisional_index(self) -> None:
-        """장중: 증권사 현재가로 S1·S2·S3만 갱신하고 나머지는 전일 점수를 잇는다."""
+    def test_intraday_three_gaps_hold_previous_index(self) -> None:
+        """장중: S1·S2·S3만 확보되면 결측 기준을 넘어 전일 지수를 유지한다."""
 
         now = datetime(2026, 8, 4, 13, 30, tzinfo=SEOUL)
         with tempfile.TemporaryDirectory() as directory:
@@ -105,24 +105,24 @@ class ProvisionalPipelineTests(unittest.TestCase):
             })
             outcome = pipeline.run(TARGET, now=now, intraday=True)
 
-            self.assertEqual(outcome.status, "intraday_provisional")
+            self.assertEqual(outcome.status, "carried_forward")
             self.assertIsNotNone(outcome.result)
             assert outcome.result is not None
-            self.assertEqual(outcome.result.status, "intraday_provisional")
+            self.assertEqual(outcome.result.status, "carried_forward")
             self.assertEqual(outcome.result.data_cutoff_at, now)
             # S1·S2·S3는 당일 값, 나머지 넷은 전 거래일 점수를 이어받는다.
-            self.assertEqual(set(outcome.result.carried_forward_codes), {"S4", "S5", "S6", "S7"})
+            self.assertEqual(set(outcome.result.carried_forward_codes), {"S1", "S2", "S3", "S4", "S5", "S6", "S7"})
             self.assertEqual(
                 [component.code for component in outcome.result.components if not component.is_fallback],
-                ["S1", "S2", "S3"],
+                [],
             )
             stored = writer.load_result(TARGET)
             self.assertIsNotNone(stored)
             assert stored is not None
-            self.assertEqual(stored.status, "intraday_provisional")
+            self.assertEqual(stored.status, "carried_forward")
 
-    def test_intraday_moves_with_the_live_quote(self) -> None:
-        """장중 값은 현재가를 따라 움직여야 한다. 전일 지수 유지면 의미가 없다."""
+    def test_intraday_three_gaps_do_not_invent_a_moving_index(self) -> None:
+        """장중에도 결측 기준을 넘으면 현재가 변동과 무관하게 전일 지수를 유지한다."""
 
         now = datetime(2026, 8, 4, 13, 30, tzinfo=SEOUL)
         scores = []
@@ -143,7 +143,7 @@ class ProvisionalPipelineTests(unittest.TestCase):
                 assert outcome.result is not None
                 scores.append(outcome.result.fear_greed_score)
 
-        self.assertNotEqual(scores[0], scores[1], "현재가가 올라도 값이 그대로면 장중 잠정치가 아니다.")
+        self.assertEqual(scores[0], scores[1], "v2.1 12항은 장중에도 결측 3개 이상이면 전일 지수를 유지한다.")
 
     def test_post_close_brokerage_values_produce_the_close_provisional(self) -> None:
         """장 종료 후: KRX 미공개분을 증권사 종가로 메우면 잠정치가 나온다."""
@@ -188,12 +188,12 @@ class ProvisionalPipelineTests(unittest.TestCase):
 
             outcome = pipeline.run(TARGET, now=now, provisional_close=True)
 
-            self.assertEqual(outcome.status, "provisional_close")
+            self.assertEqual(outcome.status, "carried_forward")
             self.assertIsNotNone(outcome.result)
             assert outcome.result is not None
-            self.assertEqual(set(outcome.result.carried_forward_codes), {"S4", "S5", "S6", "S7"})
-            self.assertEqual(outcome.result.coverage, Decimal("42.9"))
-            self.assertEqual(writer.load_result(TARGET).status, "provisional_close")  # type: ignore[union-attr]
+            self.assertEqual(set(outcome.result.carried_forward_codes), {"S1", "S2", "S3", "S4", "S5", "S6", "S7"})
+            self.assertEqual(outcome.result.coverage, Decimal("0"))
+            self.assertEqual(writer.load_result(TARGET).status, "carried_forward")  # type: ignore[union-attr]
 
     def test_a_failed_source_is_missing_not_corrupt(self) -> None:
         """자료원 하나가 쉬어 가도 그날이 '자료 오염'으로 분류되면 안 된다.
@@ -218,7 +218,7 @@ class ProvisionalPipelineTests(unittest.TestCase):
                 if issue["status"] == "validation_failed"
             ]
             self.assertEqual(corruption, [], "값이 없는 자리표시자를 무결성 위반으로 세면 안 됩니다.")
-            self.assertEqual(outcome.status, "intraday_provisional")
+            self.assertEqual(outcome.status, "carried_forward")
 
     def test_an_uncovered_failure_still_blocks_the_day(self) -> None:
         """확정 경로 불변: 아무도 메우지 못한 구멍은 그대로 그날을 막는다."""

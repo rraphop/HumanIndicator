@@ -184,6 +184,20 @@ class CalculationAndChartTests(unittest.TestCase):
             self.assertEqual(stages, {"intraday": 47.2, "close": 50.9})
             self.assertEqual(current, (50.9, "provisional_close"))
 
+            # 같은 산출시각의 정정도 일별 값과 단계별 값에 함께 반영한다.
+            refresher._upsert_app_database(row(
+                "2026-08-10", "provisional_close", 51.3,
+                "2026-08-10T21:05:54+09:00",
+            ))
+            with closing(sqlite3.connect(database)) as connection:
+                stage_score = connection.execute(
+                    "SELECT fear_greed_score FROM fear_greed_stage_snapshots WHERE stage='close'"
+                ).fetchone()[0]
+                daily_score = connection.execute(
+                    "SELECT fear_greed_score FROM market_snapshots WHERE day_key='2026-08-10'"
+                ).fetchone()[0]
+            self.assertEqual((stage_score, daily_score), (51.3, 51.3))
+
             # 다음 날 장 종료 후 계산은 전날 장중 칸을 지우지 않는다.
             refresher._upsert_app_database(row(
                 "2026-08-11", "provisional_close", 52.0,

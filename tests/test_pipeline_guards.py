@@ -912,6 +912,12 @@ class PipelineGuardTests(unittest.TestCase):
         target = date(2026, 8, 4)
         with tempfile.TemporaryDirectory() as directory:
             writer = ResultWriter(Path(directory))
+            from services.fgi_calculator import FGICalculator
+            records = synthetic_history(target)
+            writer.upsert_raw(records)
+            writer.upsert_result(FGICalculator().calculate(
+                records, target_date=target, calculated_at=datetime(2026, 8, 4, 18, 10, tzinfo=SEOUL),
+                data_cutoff_at=datetime(2026, 8, 4, 15, 30, tzinfo=SEOUL), raw_snapshot_path="fixture"))
             pipeline = DailyFGIPipeline(
                 collectors={},
                 calendar=TradingCalendar(trading_dates={target}),

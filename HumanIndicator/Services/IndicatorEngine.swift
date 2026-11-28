@@ -322,6 +322,7 @@ struct KOSPIFearGreedInput {
     let corporateAA3YYield: Double?
     let corporateBBB3YYield: Double?
     let isIntraday: Bool
+    let isProvisionalClose: Bool
     let governmentBond3YYieldUnit: InterestRateUnit
     let corporateAA3YYieldUnit: InterestRateUnit
     let corporateBBB3YYieldUnit: InterestRateUnit
@@ -350,7 +351,8 @@ struct KOSPIFearGreedInput {
         corporateAA3YYieldUnit: InterestRateUnit = .percent,
         corporateBBB3YYieldUnit: InterestRateUnit = .percent,
         dataSource: String = "산출 원자료 가져오기",
-        dataCutoffAt: Date? = nil
+        dataCutoffAt: Date? = nil,
+        isProvisionalClose: Bool = false
     ) {
         self.timestamp = timestamp
         self.kospiClose = kospiClose
@@ -369,6 +371,7 @@ struct KOSPIFearGreedInput {
         self.corporateAA3YYield = corporateAA3YYield
         self.corporateBBB3YYield = corporateBBB3YYield
         self.isIntraday = isIntraday
+        self.isProvisionalClose = isProvisionalClose
         self.governmentBond3YYieldUnit = governmentBond3YYieldUnit
         self.corporateAA3YYieldUnit = corporateAA3YYieldUnit
         self.corporateBBB3YYieldUnit = corporateBBB3YYieldUnit
@@ -408,11 +411,12 @@ struct KOSPIFearGreedAuditLog: Codable {
 
 /// KOSPI 공포·탐욕지수 정식 산출식을 구현한다.
 enum KOSPIFearGreedEngine {
-    static let comparisonTradingDays = 252 * 5
+    // Conservative history acquisition budget; scoring uses five calendar years.
+    static let comparisonTradingDays = 1308
     static let componentWeight = 1.0 / 7.0
 
     private struct RawMetric {
-        let value: Double
+        let value: Decimal
         let sourceDate: String
         let source: String
     }
@@ -460,140 +464,187 @@ enum KOSPIFearGreedEngine {
     static func calculate(_ inputs: [KOSPIFearGreedInput], now: Date = .now) -> [KOSPIFearGreedResult] {
         let ordered = deduplicatedTradingInputs(inputs)
         guard !ordered.isEmpty else { return [] }
-
-        let kospiCloses = ordered.map(\.kospiClose)
-        let vkospiValues = ordered.map(\.vkospi)
-        let ktbIndexes = ordered.map(\.ktbTotalReturnIndex)
-        let pcrValues = ordered.map { input -> Double? in
-            guard let put = input.putOptionValue, let call = input.callOptionValue,
-                  put.isFinite, call.isFinite, call > 0 else { return nil }
+        let dates = ordered.map { KOSPITradingSessionPolicy.calendar.startOfDay(for: $0.timestamp) }
+        let historical = ordered.map { !$0.isIntraday && !$0.isProvisionalClose }
+        func average(_ values: [Decimal?], _ index: Int, _ count: Int) -> Decimal? {
+            guard index >= count - 1,
+                  ((index - count + 1)..<index).allSatisfy({ historical[$0] }) else { return nil }
+            return decimalAverage(values, index, count)
+        }
+        let closes = ordered.map { decimal($0.kospiClose) }
+        var volatility = ordered.map { decimal($0.vkospi) }
+        var bonds = ordered.map { decimal($0.ktbTotalReturnIndex) }
+        let k200 = ordered.map { decimal($0.kospi200Close) }
+        var volatilityBackups = Set<Int>()
+        var bondCarries = Set<Int>()
+        for index in ordered.indices {
+            if volatility[index] == nil, index >= 20 {
+                let window = Array(k200[(index - 20)...index])
+                if ((index - 20)..<index).allSatisfy({ historical[$0] }), window.allSatisfy({ $0 != nil && $0! > 0 }) {
+                    let returns = (1..<window.count).map { window[$0]! / window[$0 - 1]! - 1 }
+                    if let deviation = standardDeviation(returns) {
+                        volatility[index] = deviation * decimal(sqrt(252))! * 100
+                        volatilityBackups.insert(index)
+                    }
+                }
+            }
+            if bonds[index] == nil, index > 0, historical[index - 1], let previous = bonds[index - 1], !bondCarries.contains(index - 1) {
+                bonds[index] = previous
+                bondCarries.insert(index)
+            }
+        }
+        let rawPCR = ordered.map { input -> Decimal? in
+            guard let put = decimal(input.putOptionValue), let call = decimal(input.callOptionValue), call > 0 else { return nil }
             return put / call
         }
-        var rawSeries = Array(
-            repeating: Array<RawMetric?>(repeating: nil, count: ordered.count),
-            count: componentNames.count
-        )
-
-        for index in ordered.indices {
-            let input = ordered[index]
-            let sourceDate = DateKey.make(input.timestamp)
-            func metric(_ value: Double, componentIndex: Int) -> RawMetric {
-                RawMetric(
-                    value: value,
-                    sourceDate: sourceDate,
-                    source: componentSourceOrganizations[componentIndex]
-                )
-            }
-
-            if let average = movingAverage(kospiCloses, through: index, count: 125),
-               let close = input.kospiClose, close.isFinite, average != 0 {
-                rawSeries[0][index] = metric(close / average, componentIndex: 0)
-            }
-
-            if let highs = input.newHighCount, let lows = input.newLowCount,
-               let eligible = input.eligibleKospiCount, eligible > 0 {
-                rawSeries[1][index] = metric(Double(highs - lows) / Double(eligible), componentIndex: 1)
-            }
-
-            if let advances = input.advances, let declines = input.declines, advances + declines > 0 {
-                rawSeries[2][index] = metric(Double(advances) / Double(advances + declines), componentIndex: 2)
-            }
-
-            if let pcr5 = movingAverage(pcrValues, through: index, count: 5) {
-                rawSeries[3][index] = metric(pcr5, componentIndex: 3)
-            }
-
-            if let vkospiAverage = movingAverage(vkospiValues, through: index, count: 50),
-               let vkospi = input.vkospi, vkospi.isFinite, vkospiAverage != 0 {
-                rawSeries[4][index] = metric(vkospi / vkospiAverage, componentIndex: 4)
-            }
-
-            if index >= 20,
-               let kospi = input.kospiClose, let pastKospi = kospiCloses[index - 20], pastKospi != 0,
-               let ktb = ktbIndexes[index], let pastKTB = ktbIndexes[index - 20], pastKTB != 0 {
-                rawSeries[5][index] = metric(
-                    (kospi / pastKospi - 1) - (ktb / pastKTB - 1),
-                    componentIndex: 5
-                )
-            }
-
-            if let government = input.governmentBond3YYield,
-               let aa = input.corporateAA3YYield,
-               let bbb = input.corporateBBB3YYield {
-                let governmentBP = input.governmentBond3YYieldUnit.basisPoints(government)
-                let aaBP = input.corporateAA3YYieldUnit.basisPoints(aa)
-                let bbbBP = input.corporateBBB3YYieldUnit.basisPoints(bbb)
-                let spreadAA = aaBP - governmentBP
-                let spreadBBBAA = bbbBP - aaBP
-                rawSeries[6][index] = metric(0.5 * spreadAA + 0.5 * spreadBBBAA, componentIndex: 6)
+        var pcr = rawPCR
+        let expiries = optionExpiryKinds(dates)
+        var pendingExpiry = Set<Int>()
+        for index in ordered.indices where index >= 20 {
+            guard ordered[index].isOptionExpiration || expiries[index] != nil,
+                  let current = rawPCR[index], let previous = rawPCR[index - 1],
+                  ((index - 20)..<index).allSatisfy({ historical[$0] }) else { continue }
+            let prior = Array(rawPCR[(index - 20)..<index]).compactMap { $0 }
+            guard prior.count == 20, let deviation = standardDeviation(prior) else { continue }
+            let average = prior.reduce(0, +) / 20
+            guard current != average, abs(current - average) >= 3 * deviation else { continue }
+            if index + 1 < ordered.count, historical[index + 1], let following = rawPCR[index + 1] {
+                pcr[index] = (previous + following) / 2
+            } else {
+                pcr[index] = previous
+                pendingExpiry.insert(index)
             }
         }
-
+        var rawSeries = Array(repeating: Array<RawMetric?>(repeating: nil, count: ordered.count), count: 7)
+        for index in ordered.indices {
+            let input = ordered[index]
+            func metric(_ value: Decimal, _ component: Int, sourceIndex: Int? = nil) -> RawMetric {
+                RawMetric(value: value, sourceDate: DateKey.make(ordered[sourceIndex ?? index].timestamp),
+                          source: componentSourceOrganizations[component])
+            }
+            if let ma = average(closes, index, 125), ma != 0, let close = closes[index] {
+                rawSeries[0][index] = metric(close / ma, 0)
+            }
+            if let high = input.newHighCount, let low = input.newLowCount, let eligible = input.eligibleKospiCount, eligible > 0 {
+                rawSeries[1][index] = metric((Decimal(high) - Decimal(low)) / Decimal(eligible), 1)
+            }
+            if let up = input.advances, let down = input.declines, Decimal(up) + Decimal(down) > 0 {
+                rawSeries[2][index] = metric(Decimal(up) / (Decimal(up) + Decimal(down)), 2)
+            }
+            if let value = average(pcr, index, 5) { rawSeries[3][index] = metric(value, 3) }
+            if let ma = average(volatility, index, 50), ma != 0, let current = volatility[index] {
+                rawSeries[4][index] = metric(current / ma, 4)
+            }
+            if index >= 20, historical[index - 20], let close = closes[index], let pastClose = closes[index - 20], pastClose != 0,
+               let bond = bonds[index], let pastBond = bonds[index - 20], pastBond != 0 {
+                rawSeries[5][index] = metric((close / pastClose - 1) - (bond / pastBond - 1), 5,
+                                           sourceIndex: bondCarries.contains(index) ? index - 1 : nil)
+            }
+            func rate(_ value: Double?, _ unit: InterestRateUnit) -> Decimal? {
+                decimal(value).map { unit == .basisPoint ? $0 / 100 : $0 }
+            }
+            if let government = rate(input.governmentBond3YYield, input.governmentBond3YYieldUnit),
+               let aa = rate(input.corporateAA3YYield, input.corporateAA3YYieldUnit),
+               let bbb = rate(input.corporateBBB3YYield, input.corporateBBB3YYieldUnit) {
+                rawSeries[6][index] = metric((aa - government) / 2 + (bbb - aa) / 2, 6)
+            }
+        }
         var results: [KOSPIFearGreedResult] = []
         for index in ordered.indices {
             let input = ordered[index]
             let cutoff = input.dataCutoffAt ?? KOSPITradingSessionPolicy.marketClose(on: input.timestamp)
-            let components = componentNames.indices.map { componentIndex -> ComponentMetric? in
-                guard let raw = rawSeries[componentIndex][index],
-                      let percentile = percentile(for: raw, at: index, series: rawSeries[componentIndex]) else {
-                    return nil
+            let intraday = input.isIntraday || KOSPITradingSessionPolicy.isBeforeFinalizationCutoff(tradingDate: input.timestamp, now: now)
+            let startDate = KOSPITradingSessionPolicy.calendar.date(byAdding: .year, value: -5, to: dates[index])!
+            let start = dates.firstIndex { $0 >= startDate } ?? index
+            let warmed = dates[0] <= startDate && start >= 124
+            var components: [ComponentMetric] = []
+            var missing: [Int] = []
+            for component in 0..<7 {
+                let values = warmed ? (start...index).filter { $0 == index || historical[$0] }.compactMap { rawSeries[component][$0]?.value } : []
+                if warmed, let raw = rawSeries[component][index], !values.isEmpty {
+                    let lower = values.filter { $0 < raw.value }.count
+                    let equal = values.filter { $0 == raw.value }.count
+                    let percentile = (Decimal(lower) + Decimal(equal) / 2) / Decimal(values.count) * 100
+                    let score = [3, 4, 6].contains(component) ? 100 - percentile : percentile
+                    var notes: [String] = []
+                    if component == 3, let kinds = expiries[index] { notes.append("옵션 만기: " + kinds.joined(separator: ", ")) }
+                    if component == 3, pendingExpiry.contains(where: { $0 >= max(0, index - 4) && $0 <= index }) {
+                        notes.append("다음 거래일 PCR 대기 · 잠정 보정")
+                    }
+                    if component == 4, volatilityBackups.contains(index) { notes.append("KOSPI200 RV20 대체 · 잠정") }
+                    if component == 5, bondCarries.contains(index) { notes.append("국고채 TR 전 거래일 원자료 1회 승계") }
+                    components.append(ComponentMetric(name: componentNames[component], score: number(score), weight: componentWeight,
+                        rawValue: number(raw.value), percentile: number(percentile), sourceDate: raw.sourceDate,
+                        source: raw.source, note: notes.isEmpty ? nil : notes.joined(separator: " · ")))
+                } else {
+                    missing.append(component)
+                    if let previous = results.last?.components.first(where: { $0.name == componentNames[component] }) {
+                        var carried = previous
+                        carried.note = "결측 · 전 거래일 구성요소 점수 유지"
+                        components.append(carried)
+                    }
                 }
-                let isFearType = [3, 4, 6].contains(componentIndex)
-                let score = isFearType ? 100 - percentile : percentile
-                return ComponentMetric(
-                    name: componentNames[componentIndex],
-                    score: IndicatorEngine.clamped(score),
-                    weight: componentWeight,
-                    rawValue: raw.value,
-                    percentile: percentile,
-                    sourceDate: raw.sourceDate,
-                    source: raw.source
-                )
             }
-
-            let missing = components.indices.filter { components[$0] == nil }
-            let temporalIntraday = input.isIntraday
-                || input.timestamp > now
-                || KOSPITradingSessionPolicy.isBeforeFinalizationCutoff(tradingDate: input.timestamp, now: now)
-            if !missing.isEmpty {
-                let result = KOSPIFearGreedResult(
-                    timestamp: input.timestamp,
-                    score: nil,
-                    scoreBeforeRounding: nil,
-                    components: components.compactMap { $0 },
-                    status: temporalIntraday ? .provisionalIntraday : .provisionalMissingData,
-                    missingComponentCount: missing.count,
-                    calculatedAt: now,
-                    dataCutoffAt: cutoff
-                )
-                results.append(result)
-                continue
-            }
-
-            let completed = components.compactMap { $0 }
-            let scoreBeforeRounding = equalWeightRawScore(completed.map(\.score))
-            let score = scoreBeforeRounding.map { roundHalfUp($0, scale: 1) }
+            let previous = results.last
+            let coreMissing = missing.filter { [0, 2, 4].contains($0) }.count
+            let hold = missing.count >= 3 || coreMissing >= 2
+            let canCompute = warmed && components.count == 7 && !hold
+            let rawScore = canCompute ? equalWeightRawScore(components.map(\.score)) : nil
+            let score = hold ? previous?.score : rawScore.map { roundHalfUp($0, scale: 1) }
+            let pending = pendingExpiry.contains { $0 >= max(0, index - 4) && $0 <= index }
             let status: FearGreedCalculationStatus
-            if temporalIntraday {
-                status = .provisionalIntraday
-            } else if score == nil {
-                status = .provisionalMissingData
-            } else {
-                status = .final
+            if hold && score != nil { status = .carriedForward }
+            else if intraday { status = .provisionalIntraday }
+            else if !canCompute || missing.count >= 2 || missing.contains(0) || missing.contains(2)
+                     || volatilityBackups.contains(index) || pending || input.isProvisionalClose { status = .provisionalClose }
+            else { status = .final }
+            if hold, let previous, previous.score != nil {
+                components = previous.components.map { component in
+                    var held = component; held.note = "결측 기준 초과 · 전 거래일 지수 유지"; return held
+                }
             }
-            let result = KOSPIFearGreedResult(
-                timestamp: input.timestamp,
-                score: score,
-                scoreBeforeRounding: scoreBeforeRounding,
-                components: completed,
-                status: status,
-                missingComponentCount: missing.count,
-                calculatedAt: now,
-                dataCutoffAt: cutoff
-            )
-            results.append(result)
+            results.append(KOSPIFearGreedResult(timestamp: input.timestamp, score: score,
+                scoreBeforeRounding: hold ? previous?.scoreBeforeRounding : rawScore, components: components,
+                status: status, missingComponentCount: missing.count, calculatedAt: now, dataCutoffAt: cutoff))
         }
         return results
+    }
+
+    private static func decimal(_ value: Double?) -> Decimal? {
+        guard let value, value.isFinite else { return nil }
+        return Decimal(string: String(value), locale: Locale(identifier: "en_US_POSIX"))
+    }
+    private static func number(_ value: Decimal) -> Double { NSDecimalNumber(decimal: value).doubleValue }
+    private static func decimalAverage(_ values: [Decimal?], _ index: Int, _ count: Int) -> Decimal? {
+        guard index >= count - 1 else { return nil }
+        let window = values[(index - count + 1)...index].compactMap { $0 }
+        return window.count == count ? window.reduce(0, +) / Decimal(count) : nil
+    }
+    private static func standardDeviation(_ values: [Decimal]) -> Decimal? {
+        guard values.count > 1 else { return nil }
+        let mean = values.reduce(0, +) / Decimal(values.count)
+        let variance = values.reduce(Decimal.zero) { $0 + ($1 - mean) * ($1 - mean) } / Decimal(values.count - 1)
+        return decimal(sqrt(number(variance)))
+    }
+
+    /// Monthly and weekly expiries remain distinct in component audit notes.
+    private static func optionExpiryKinds(_ dates: [Date]) -> [Int: [String]] {
+        guard let first = dates.first, let last = dates.last else { return [:] }
+        let calendar = KOSPITradingSessionPolicy.calendar
+        var result: [Int: [String]] = [:]
+        var cursor = first
+        var session = 0
+        while cursor <= last {
+            while session + 1 < dates.count && dates[session + 1] <= cursor { session += 1 }
+            let weekday = calendar.component(.weekday, from: cursor)
+            let day = calendar.component(.day, from: cursor)
+            let key = DateKey.make(cursor)
+            if weekday == 5 && (8...14).contains(day) { result[session, default: []].append("monthly") }
+            else if weekday == 5 && key >= "2019-09-23" { result[session, default: []].append("weekly_thursday") }
+            if weekday == 2 && key >= "2023-07-31" { result[session, default: []].append("weekly_monday") }
+            cursor = calendar.date(byAdding: .day, value: 1, to: cursor)!
+        }
+        return result
     }
 
     static func auditLogData(result: KOSPIFearGreedResult, input: KOSPIFearGreedInput) -> Data? {
@@ -622,15 +673,6 @@ enum KOSPIFearGreedEngine {
         return try? encoder.encode(log)
     }
 
-    private static func percentile(for current: RawMetric, at index: Int, series: [RawMetric?]) -> Double? {
-        guard index >= comparisonTradingDays - 1 else { return nil }
-        let start = index - comparisonTradingDays + 1
-        guard series[0...start].contains(where: { $0 != nil }) else { return nil }
-        // 결측 원지표는 N과 순위 계산에서 제외하되, 비교 기간은 1,260거래일로 고정한다.
-        let values = series[start...index].compactMap { $0?.value }
-        return averageRankPercentile(current: current.value, comparisonSet: values)
-    }
-
     private static func deduplicatedTradingInputs(_ inputs: [KOSPIFearGreedInput]) -> [KOSPIFearGreedInput] {
         var byDay: [String: KOSPIFearGreedInput] = [:]
         for input in inputs where KOSPITradingSessionPolicy.isWeekday(input.timestamp) {
@@ -639,7 +681,9 @@ enum KOSPIFearGreedEngine {
                 byDay[key] = input
                 continue
             }
-            if (existing.isIntraday && !input.isIntraday) || input.timestamp > existing.timestamp {
+            let existingStage = existing.isIntraday ? 0 : existing.isProvisionalClose ? 1 : 2
+            let incomingStage = input.isIntraday ? 0 : input.isProvisionalClose ? 1 : 2
+            if incomingStage > existingStage || (incomingStage == existingStage && input.timestamp >= existing.timestamp) {
                 byDay[key] = input
             }
         }

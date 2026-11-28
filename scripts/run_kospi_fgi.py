@@ -60,7 +60,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--raw-api-endpoint", help="Optional raw-record API; uses the same S1-S7 calculator")
     parser.add_argument("--import-wide-csv", type=Path, help="Import a template-shaped raw CSV into the cumulative raw store")
     parser.add_argument("--intraday", action="store_true", help="장중 잠정치 계산: 18:05 게이트를 지나고 final을 만들지 않습니다")
-    parser.add_argument("--bootstrap", action="store_true", help="Build the minimum 1,384-trading-day raw history, resumably")
+    parser.add_argument("--bootstrap", action="store_true", help="Build five calendar years plus S1 warm-up history, resumably")
     parser.add_argument("--progress-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--check-krx-open-api", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--self-check", action="store_true", help=argparse.SUPPRESS)
@@ -395,6 +395,7 @@ def main() -> int:
                 now,
                 progress=progress,
                 provisional_today=today_provisional_request(now, calendar, pipeline),
+                force=args.force,
             )
         outcome = pipeline.run(target_date, now=now, force=args.force, intraday=args.intraday)
     except RuntimeError as error:
@@ -550,6 +551,7 @@ def run_catch_up(
     *,
     progress: ProgressReporter | None = None,
     provisional_today: tuple[date, bool] | None = None,
+    force: bool = False,
 ) -> int:
     """Calculate every missing KRX trading day through the latest target."""
 
@@ -617,17 +619,34 @@ def run_catch_up(
         f"마지막 계산일 {last_final.isoformat()}" if last_final else "기존 계산 결과 없음",
     )
 
-    if last_final is not None and last_final >= target_date:
+    # Search the published span, not just dates after max(final). Warm-up rows
+    # before the first published result are intentionally not backfilled.
+    stored_rows = writer.read_csv(writer.results_path) if hasattr(writer, "results_path") else []
+    published = {date.fromisoformat(row["date"]) for row in stored_rows if row.get("date")}
+    first = min(published | final_dates) if published or final_dates else target_date
+    gaps = {day for day in calendar.trading_dates if first <= day <= target_date and day not in final_dates}
+    gaps.update(day for day in published if day <= target_date and day not in final_dates)
+    if force:
+        gaps.add(target_date)
+    if last_final is not None and last_final >= target_date and not gaps:
+        if hasattr(pipeline, "chart_refresher"):
+            try:
+                pipeline.chart_refresher.refresh(writer.load_raw_records())
+            except Exception as error:
+                progress.report(1.0, "그래프 갱신 실패", str(error))
+                print(json.dumps({
+                    "date": target_date.isoformat(),
+                    "status": "chart_refresh_failed",
+                    "attempt": 0,
+                    "calculated_dates": [],
+                    "calculated_count": 0,
+                    "failures": [{"code": "chart_refresh_failed", "message": str(error), "source": "chart_refresher"}],
+                    "validation_issues": [],
+                }, ensure_ascii=False, indent=2))
+                return 2
         progress.report(1.0, "최신 계산 완료", target_date.isoformat())
-        return finish({
-            "date": target_date.isoformat(),
-            "status": "already_final",
-            "attempt": 0,
-            "calculated_dates": [],
-            "calculated_count": 0,
-            "failures": [],
-            "validation_issues": [],
-        }, 0)
+        return finish({"date": target_date.isoformat(), "status": "already_final", "attempt": 0,
+                       "calculated_dates": [], "calculated_count": 0, "failures": [], "validation_issues": []}, 0)
 
     blocker: CollectorError | None = None
     if last_final is None:
@@ -646,7 +665,7 @@ def run_catch_up(
         )
         # A source that goes down at the frontier must not discard the earlier
         # days we can already calculate from raw we hold.
-        if not candidates and blocker is not None:
+        if not candidates and blocker is not None and not gaps:
             # KRX가 최신 세션을 아직 공개하지 않은 것은 고장이 아니라 일정이다.
             # Open API는 기준일 다음 영업일에야 그 세션을 싣고, 그때까지 그 날은
             # 증권사 자료로 만든 잠정치로 서 있다가 공개되면 확정치로 바뀐다.
@@ -678,7 +697,7 @@ def run_catch_up(
             }, ensure_ascii=False, indent=2))
             return 2
 
-    missing = [day for day in candidates if day not in final_dates]
+    missing = sorted({day for day in candidates if day not in final_dates} | gaps)
     if not missing:
         progress.report(1.0, "최신 계산 완료", target_date.isoformat())
         return finish({
@@ -694,6 +713,12 @@ def run_catch_up(
     calculated: list[date] = []
     anomalies: list[str] = []
     last_outcome = None
+    # 과거 미완료일 보충(gaps)은 최신 거래일 계산을 막으면 안 된다. 자료원이
+    # 더는 그날을 제공하지 않으면 매번 같은 날에서 멈춰, 그 뒤의 모든 날이
+    # 영영 계산되지 않았다. 최신 구간(frontier)의 실패만 중단 사유로 삼고,
+    # 과거 날짜의 실패는 기록해 두고 다음 실행에서 다시 시도한다.
+    frontier = set(candidates) | ({target_date} if force else set())
+    skipped_gaps: list[Mapping[str, Any]] = []
     total = len(missing)
     for index, day in enumerate(missing):
         pipeline.progress_callback = lambda fraction, phase, detail, index=index, day=day: progress.report(
@@ -702,11 +727,29 @@ def run_catch_up(
             f"{index + 1:,}/{total:,} · {day.isoformat()} · {detail or phase}",
         )
         # A previous transient failure must not permanently block this date.
-        last_outcome = pipeline.run(day, now=now, force=True)
+        options = {"force": True}
+        if force:
+            options["reuse_complete_raw"] = False
+        outcome = pipeline.run(day, now=now, **options)
         # 12항의 잠정치와 전일 지수 유지도 그날의 정상적인 산출 결과다.
         # `provisional_close`는 계산기가 실제로 내보내는 이름이다. 예전 이름을
         # 그대로 두는 바람에, 보조 자료원으로 채운 날이 나오면 그날부터 따라잡기
         # 전체가 중단됐다.
+        if outcome.status not in CATCH_UP_SUCCESS_STATUSES and day not in frontier:
+            first_message = next(
+                (str(item.get("message")) for item in (*outcome.failures, *outcome.validation_issues)
+                 if item.get("message")),
+                "원인 미상",
+            )
+            skipped_gaps.append({
+                "code": outcome.status,
+                "message": f"{day.isoformat()} 과거 미완료일 보충 실패(다음 계산 때 재시도): {first_message}",
+                "source": day.isoformat(),
+                "retryable": True,
+                "details": {},
+            })
+            continue
+        last_outcome = outcome
         if last_outcome.status not in CATCH_UP_SUCCESS_STATUSES:
             progress.report(1.0, "누락 계산 중단", f"{day.isoformat()} · {index + 1:,}/{total:,}")
             print(json.dumps({
@@ -727,18 +770,20 @@ def run_catch_up(
         )
 
     reached = max(calculated) if calculated else target_date
+    partial = blocker is not None or bool(skipped_gaps)
     progress.report(1.0, "누락 계산 완료", f"{len(calculated):,}거래일 · {reached.isoformat()}")
+    failures = ([blocker.as_dict()] if blocker is not None else []) + skipped_gaps
     return finish({
         "date": reached.isoformat(),
-        "status": "catchup_partial" if blocker is not None else "final",
+        "status": "catchup_partial" if partial else last_outcome.status if last_outcome else "already_final",
         "attempt": last_outcome.attempt if last_outcome else 0,
         "calculated_dates": [value.isoformat() for value in calculated],
         "calculated_count": len(calculated),
         "result": last_outcome.result.as_dict() if last_outcome and last_outcome.result else None,
-        "failures": [blocker.as_dict()] if blocker is not None else [],
+        "failures": failures,
         "validation_issues": [],
         "anomalies": anomalies,
-    }, 2 if blocker is not None else 0)
+    }, 2 if partial else 0)
 
 
 def discover_catch_up_dates(
@@ -991,5 +1036,34 @@ def discover_bootstrap_dates(
     return candidates
 
 
+def run_main() -> int:
+    """`main()` with a last-resort JSON answer for the app.
+
+    The app reads one JSON object from stdout. An unexpected exception used to
+    leave only a Python traceback, which the app had to show verbatim. Report it
+    as `worker_failed` with the exception's own message instead, and keep the
+    full traceback on stderr for diagnosis.
+    """
+
+    try:
+        return main()
+    except SystemExit:
+        raise
+    except Exception as error:  # noqa: BLE001 - this is the process boundary
+        import traceback
+
+        traceback.print_exc(file=sys.stderr)
+        print(json.dumps({
+            "date": "-",
+            "status": "worker_failed",
+            "attempt": 0,
+            "result": None,
+            "message": f"{type(error).__name__}: {error}",
+            "failures": [],
+            "validation_issues": [],
+        }, ensure_ascii=False, indent=2))
+        return 2
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_main())

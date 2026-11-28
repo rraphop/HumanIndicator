@@ -31,7 +31,7 @@ struct KOSPIRawImportSummary {
         if finalDays > 0 {
             return "\(base) · 확정 지수 \(finalDays)일 계산·그래프 반영"
         }
-        let history = remainingHistoryDays > 0 ? " · 준비 이력 \(remainingHistoryDays)일 부족" : ""
+        let history = remainingHistoryDays > 0 ? " · 준비 목표까지 약 \(remainingHistoryDays)거래일" : ""
         let options = missingOptionDays > 0 ? " · 옵션 거래대금 \(missingOptionDays)일 결측" : ""
         return "\(base) · 확정 지수 0일\(history)\(options)"
     }
@@ -120,6 +120,7 @@ final class SnapshotStore: ObservableObject {
             guard sqlite3_open_v2(path, &database, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
                 throw SnapshotStoreError.sqlite(database.map { String(cString: sqlite3_errmsg($0)) } ?? "열기 실패")
             }
+            sqlite3_busy_timeout(database, 5000)
             try execute("PRAGMA journal_mode=WAL")
             try execute("PRAGMA foreign_keys=ON")
             try migrate()
@@ -181,7 +182,9 @@ final class SnapshotStore: ObservableObject {
                 result[key] = input
                 return
             }
-            if (existing.isIntraday && !input.isIntraday) || input.timestamp > existing.timestamp {
+            let existingStage = existing.isIntraday ? 0 : existing.isProvisionalClose ? 1 : 2
+            let incomingStage = input.isIntraday ? 0 : input.isProvisionalClose ? 1 : 2
+            if incomingStage > existingStage || (incomingStage == existingStage && input.timestamp >= existing.timestamp) {
                 result[key] = input
             }
         }
@@ -205,13 +208,13 @@ final class SnapshotStore: ObservableObject {
         let resultByDay = Dictionary(uniqueKeysWithValues: results.map { (DateKey.make($0.timestamp), $0) })
         let calculatedRecords = stored.map { input -> ImportedRecord in
             let result = resultByDay[DateKey.make(input.timestamp)]
-            let hasFinalScore = result?.score != nil && result?.status == .final
+            let hasCalculatedScore = result?.score != nil
             return ImportedRecord(
                 timestamp: input.timestamp,
                 humanRawScore: nil,
                 humanScore: nil,
                 confidence: nil,
-                fearGreedScore: hasFinalScore ? result?.score : nil,
+                fearGreedScore: hasCalculatedScore ? result?.score : nil,
                 kospiOpen: nil,
                 kospiHigh: nil,
                 kospiLow: nil,
@@ -220,13 +223,13 @@ final class SnapshotStore: ObservableObject {
                 positiveRatio: nil,
                 neutralRatio: nil,
                 negativeRatio: nil,
-                dataSource: hasFinalScore ? "KOSPI FGI 산출 · \(input.dataSource)" : input.dataSource,
+                dataSource: hasCalculatedScore ? "KOSPI FGI 산출 · \(input.dataSource)" : input.dataSource,
                 keywords: nil,
                 sources: nil,
                 hourly: nil,
-                components: hasFinalScore ? result?.components : nil,
+                components: hasCalculatedScore ? result?.components : nil,
                 fearGreedStatus: result?.status,
-                fearGreedCalculatedAt: hasFinalScore ? result?.calculatedAt : nil,
+                fearGreedCalculatedAt: hasCalculatedScore ? result?.calculatedAt : nil,
                 fearGreedDataCutoffAt: result?.dataCutoffAt ?? input.dataCutoffAt
             )
         }
@@ -328,6 +331,7 @@ final class SnapshotStore: ObservableObject {
             component_metrics BLOB NOT NULL
         )
         """)
+        try addColumnIfNeeded("is_provisional_close", declaration: "INTEGER NOT NULL DEFAULT 0", table: "kospi_fgi_raw_inputs")
         try addColumnIfNeeded("kospi_open", declaration: "REAL")
         try addColumnIfNeeded("kospi_high", declaration: "REAL")
         try addColumnIfNeeded("kospi_low", declaration: "REAL")
@@ -359,37 +363,8 @@ final class SnapshotStore: ObservableObject {
           AND data_source LIKE 'ChatGPT %'
           AND CAST(component_metrics AS TEXT) LIKE '%20일 모멘텀%'
         """)
-        // 2026-08-04의 43.9는 정식 산식이 금지한 PCR 거래량·RV20·ETF 대체치를
-        // 확정치로 잘못 가져온 기록이다. 검증된 동일 입력
-        // S1~S7 = 53, 27, 94, 10, 5, 6, 27을 Decimal half-up으로 계산한 31.7로 복구한다.
-        try execute("""
-        UPDATE market_snapshots
-        SET fear_greed_score = 31.7,
-            fear_greed_status = 'final',
-            calculated_at = strftime('%s', 'now'),
-            data_cutoff_at = 1785825000,
-            data_source = '한국거래소 · 한국은행',
-            component_metrics = CAST('[{"name":"S1 시장 모멘텀","score":53,"percentile":53,"sourceDate":"2026-08-04","source":"한국거래소","weight":0.14285714285714285},{"name":"S2 주가 강세","score":27,"percentile":27,"sourceDate":"2026-08-04","source":"한국거래소","weight":0.14285714285714285},{"name":"S3 시장 폭","score":94,"percentile":94,"sourceDate":"2026-08-04","source":"한국거래소","weight":0.14285714285714285},{"name":"S4 풋·콜 옵션 심리","score":10,"percentile":90,"sourceDate":"2026-08-04","source":"한국거래소","weight":0.14285714285714285},{"name":"S5 시장 변동성","score":5,"percentile":95,"sourceDate":"2026-08-04","source":"한국거래소","weight":0.14285714285714285},{"name":"S6 안전자산 수요","score":6,"percentile":6,"sourceDate":"2026-08-04","source":"한국거래소","weight":0.14285714285714285},{"name":"S7 신용위험 선호","score":27,"percentile":73,"sourceDate":"2026-08-04","source":"한국은행","weight":0.14285714285714285}]' AS BLOB)
-        WHERE day_key = '2026-08-04'
-          AND (
-              fear_greed_score = 43.9
-              OR data_source LIKE '%missing_data_rule_carry_forward_from_2019-11-07_volume_PCR_backup%'
-              OR data_source LIKE '%채팅 입력 스냅샷%'
-              OR CAST(component_metrics AS TEXT) LIKE '%사용자 제공 채팅 입력%'
-              OR CAST(component_metrics AS TEXT) LIKE '%20일 모멘텀%'
-              OR (
-                  fear_greed_score = 31.7
-                  AND fear_greed_status = 'final'
-                  AND CAST(component_metrics AS TEXT) LIKE '%S1 시장 모멘텀%'
-                  AND CAST(component_metrics AS TEXT) LIKE '%S7 신용위험 선호%'
-                  AND (
-                      calculated_at IS NULL
-                      OR data_cutoff_at IS NULL
-                      OR CAST(component_metrics AS TEXT) NOT LIKE '%sourceDate%'
-                  )
-              )
-          )
-        """)
+        // Historical result correction must be an explicit, auditable action.
+        // Never rewrite a user's score merely because a date/value matches an old bug.
         // 이전에 저장된 산출식 버전 표기도 화면·내보내기에 다시 나오지 않게 정리한다.
         try execute("""
         UPDATE market_snapshots
@@ -405,10 +380,10 @@ final class SnapshotStore: ObservableObject {
         try execute("CREATE INDEX IF NOT EXISTS idx_market_snapshots_timestamp ON market_snapshots(timestamp DESC)")
     }
 
-    private func addColumnIfNeeded(_ name: String, declaration: String) throws {
+    private func addColumnIfNeeded(_ name: String, declaration: String, table: String = "market_snapshots") throws {
         guard let database else { throw SnapshotStoreError.unavailable }
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(database, "PRAGMA table_info(market_snapshots)", -1, &statement, nil) == SQLITE_OK,
+        guard sqlite3_prepare_v2(database, "PRAGMA table_info(\(table))", -1, &statement, nil) == SQLITE_OK,
               let statement else {
             throw SnapshotStoreError.sqlite(String(cString: sqlite3_errmsg(database)))
         }
@@ -420,7 +395,7 @@ final class SnapshotStore: ObservableObject {
                 break
             }
         }
-        if !exists { try execute("ALTER TABLE market_snapshots ADD COLUMN \(name) \(declaration)") }
+        if !exists { try execute("ALTER TABLE \(table) ADD COLUMN \(name) \(declaration)") }
     }
 
     private func execute(_ sql: String) throws {
@@ -511,7 +486,7 @@ final class SnapshotStore: ObservableObject {
         WHERE excluded.day_key > fear_greed_stage_snapshots.day_key
            OR (excluded.day_key = fear_greed_stage_snapshots.day_key
                AND COALESCE(excluded.calculated_at, 0)
-                   > COALESCE(fear_greed_stage_snapshots.calculated_at, 0))
+                   >= COALESCE(fear_greed_stage_snapshots.calculated_at, 0))
         """
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
@@ -542,32 +517,39 @@ final class SnapshotStore: ObservableObject {
             vkospi, kospi200_close, ktb_total_return_index, government_bond_3y_yield,
             corporate_aa_3y_yield, corporate_bbb_3y_yield, is_intraday,
             government_bond_3y_yield_unit, corporate_aa_3y_yield_unit,
-            corporate_bbb_3y_yield_unit, data_source, data_cutoff_at, imported_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            corporate_bbb_3y_yield_unit, data_source, data_cutoff_at, imported_at, is_provisional_close
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(day_key) DO UPDATE SET
             timestamp=MAX(kospi_fgi_raw_inputs.timestamp, excluded.timestamp),
-            kospi_close=COALESCE(excluded.kospi_close, kospi_fgi_raw_inputs.kospi_close),
-            new_high_count=COALESCE(excluded.new_high_count, kospi_fgi_raw_inputs.new_high_count),
-            new_low_count=COALESCE(excluded.new_low_count, kospi_fgi_raw_inputs.new_low_count),
-            eligible_kospi_count=COALESCE(excluded.eligible_kospi_count, kospi_fgi_raw_inputs.eligible_kospi_count),
-            advances=COALESCE(excluded.advances, kospi_fgi_raw_inputs.advances),
-            declines=COALESCE(excluded.declines, kospi_fgi_raw_inputs.declines),
-            put_option_value=COALESCE(excluded.put_option_value, kospi_fgi_raw_inputs.put_option_value),
-            call_option_value=COALESCE(excluded.call_option_value, kospi_fgi_raw_inputs.call_option_value),
+            kospi_close=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.kospi_close, kospi_fgi_raw_inputs.kospi_close) ELSE excluded.kospi_close END,
+            new_high_count=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.new_high_count, kospi_fgi_raw_inputs.new_high_count) ELSE excluded.new_high_count END,
+            new_low_count=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.new_low_count, kospi_fgi_raw_inputs.new_low_count) ELSE excluded.new_low_count END,
+            eligible_kospi_count=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.eligible_kospi_count, kospi_fgi_raw_inputs.eligible_kospi_count) ELSE excluded.eligible_kospi_count END,
+            advances=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.advances, kospi_fgi_raw_inputs.advances) ELSE excluded.advances END,
+            declines=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.declines, kospi_fgi_raw_inputs.declines) ELSE excluded.declines END,
+            put_option_value=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.put_option_value, kospi_fgi_raw_inputs.put_option_value) ELSE excluded.put_option_value END,
+            call_option_value=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.call_option_value, kospi_fgi_raw_inputs.call_option_value) ELSE excluded.call_option_value END,
             is_option_expiration=MAX(kospi_fgi_raw_inputs.is_option_expiration, excluded.is_option_expiration),
-            vkospi=COALESCE(excluded.vkospi, kospi_fgi_raw_inputs.vkospi),
-            kospi200_close=COALESCE(excluded.kospi200_close, kospi_fgi_raw_inputs.kospi200_close),
-            ktb_total_return_index=COALESCE(excluded.ktb_total_return_index, kospi_fgi_raw_inputs.ktb_total_return_index),
-            government_bond_3y_yield=COALESCE(excluded.government_bond_3y_yield, kospi_fgi_raw_inputs.government_bond_3y_yield),
-            corporate_aa_3y_yield=COALESCE(excluded.corporate_aa_3y_yield, kospi_fgi_raw_inputs.corporate_aa_3y_yield),
-            corporate_bbb_3y_yield=COALESCE(excluded.corporate_bbb_3y_yield, kospi_fgi_raw_inputs.corporate_bbb_3y_yield),
-            is_intraday=MIN(kospi_fgi_raw_inputs.is_intraday, excluded.is_intraday),
-            government_bond_3y_yield_unit=excluded.government_bond_3y_yield_unit,
-            corporate_aa_3y_yield_unit=excluded.corporate_aa_3y_yield_unit,
-            corporate_bbb_3y_yield_unit=excluded.corporate_bbb_3y_yield_unit,
+            vkospi=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.vkospi, kospi_fgi_raw_inputs.vkospi) ELSE excluded.vkospi END,
+            kospi200_close=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.kospi200_close, kospi_fgi_raw_inputs.kospi200_close) ELSE excluded.kospi200_close END,
+            ktb_total_return_index=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.ktb_total_return_index, kospi_fgi_raw_inputs.ktb_total_return_index) ELSE excluded.ktb_total_return_index END,
+            government_bond_3y_yield=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.government_bond_3y_yield, kospi_fgi_raw_inputs.government_bond_3y_yield) ELSE excluded.government_bond_3y_yield END,
+            corporate_aa_3y_yield=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.corporate_aa_3y_yield, kospi_fgi_raw_inputs.corporate_aa_3y_yield) ELSE excluded.corporate_aa_3y_yield END,
+            corporate_bbb_3y_yield=CASE WHEN excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close THEN COALESCE(excluded.corporate_bbb_3y_yield, kospi_fgi_raw_inputs.corporate_bbb_3y_yield) ELSE excluded.corporate_bbb_3y_yield END,
+            is_intraday=excluded.is_intraday,
+            is_provisional_close=excluded.is_provisional_close,
+            government_bond_3y_yield_unit=CASE WHEN excluded.government_bond_3y_yield IS NOT NULL THEN excluded.government_bond_3y_yield_unit ELSE kospi_fgi_raw_inputs.government_bond_3y_yield_unit END,
+            corporate_aa_3y_yield_unit=CASE WHEN excluded.corporate_aa_3y_yield IS NOT NULL THEN excluded.corporate_aa_3y_yield_unit ELSE kospi_fgi_raw_inputs.corporate_aa_3y_yield_unit END,
+            corporate_bbb_3y_yield_unit=CASE WHEN excluded.corporate_bbb_3y_yield IS NOT NULL THEN excluded.corporate_bbb_3y_yield_unit ELSE kospi_fgi_raw_inputs.corporate_bbb_3y_yield_unit END,
             data_source=excluded.data_source,
             data_cutoff_at=COALESCE(excluded.data_cutoff_at, kospi_fgi_raw_inputs.data_cutoff_at),
             imported_at=excluded.imported_at
+        WHERE (CASE WHEN excluded.is_intraday = 1 THEN 0 WHEN excluded.is_provisional_close = 1 THEN 1 ELSE 2 END)
+                > (CASE WHEN kospi_fgi_raw_inputs.is_intraday = 1 THEN 0 WHEN kospi_fgi_raw_inputs.is_provisional_close = 1 THEN 1 ELSE 2 END)
+           OR (excluded.is_intraday = kospi_fgi_raw_inputs.is_intraday
+               AND excluded.is_provisional_close = kospi_fgi_raw_inputs.is_provisional_close
+               AND COALESCE(excluded.data_cutoff_at, excluded.timestamp)
+                   >= COALESCE(kospi_fgi_raw_inputs.data_cutoff_at, kospi_fgi_raw_inputs.timestamp))
         """
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
@@ -589,16 +571,17 @@ final class SnapshotStore: ObservableObject {
         bind(input.vkospi, at: 12, to: statement)
         bind(input.kospi200Close, at: 13, to: statement)
         bind(input.ktbTotalReturnIndex, at: 14, to: statement)
-        bind(input.governmentBond3YYield, at: 15, to: statement)
-        bind(input.corporateAA3YYield, at: 16, to: statement)
-        bind(input.corporateBBB3YYield, at: 17, to: statement)
+        bind(input.governmentBond3YYield.map { input.governmentBond3YYieldUnit.basisPoints($0) / 100 }, at: 15, to: statement)
+        bind(input.corporateAA3YYield.map { input.corporateAA3YYieldUnit.basisPoints($0) / 100 }, at: 16, to: statement)
+        bind(input.corporateBBB3YYield.map { input.corporateBBB3YYieldUnit.basisPoints($0) / 100 }, at: 17, to: statement)
         sqlite3_bind_int(statement, 18, input.isIntraday ? 1 : 0)
-        bind(input.governmentBond3YYieldUnit.rawValue, at: 19, to: statement)
-        bind(input.corporateAA3YYieldUnit.rawValue, at: 20, to: statement)
-        bind(input.corporateBBB3YYieldUnit.rawValue, at: 21, to: statement)
+        bind(InterestRateUnit.percent.rawValue, at: 19, to: statement)
+        bind(InterestRateUnit.percent.rawValue, at: 20, to: statement)
+        bind(InterestRateUnit.percent.rawValue, at: 21, to: statement)
         bind(input.dataSource, at: 22, to: statement)
         bind(input.dataCutoffAt?.timeIntervalSince1970, at: 23, to: statement)
         sqlite3_bind_double(statement, 24, Date.now.timeIntervalSince1970)
+        sqlite3_bind_int(statement, 25, input.isProvisionalClose ? 1 : 0)
 
         guard sqlite3_step(statement) == SQLITE_DONE else {
             throw SnapshotStoreError.sqlite(String(cString: sqlite3_errmsg(database)))
@@ -613,7 +596,7 @@ final class SnapshotStore: ObservableObject {
                vkospi, kospi200_close, ktb_total_return_index, government_bond_3y_yield,
                corporate_aa_3y_yield, corporate_bbb_3y_yield, is_intraday,
                government_bond_3y_yield_unit, corporate_aa_3y_yield_unit,
-               corporate_bbb_3y_yield_unit, data_source, data_cutoff_at
+               corporate_bbb_3y_yield_unit, data_source, data_cutoff_at, is_provisional_close
         FROM kospi_fgi_raw_inputs ORDER BY timestamp
         """
         var statement: OpaquePointer?
@@ -641,12 +624,13 @@ final class SnapshotStore: ObservableObject {
                 governmentBond3YYield: optionalDouble(statement, 13),
                 corporateAA3YYield: optionalDouble(statement, 14),
                 corporateBBB3YYield: optionalDouble(statement, 15),
-                isIntraday: sqlite3_column_int(statement, 16) != 0,
+                isIntraday: sqlite3_column_int(statement, 16) == 1,
                 governmentBond3YYieldUnit: text(statement, 17).flatMap(InterestRateUnit.init(rawValue:)) ?? .percent,
                 corporateAA3YYieldUnit: text(statement, 18).flatMap(InterestRateUnit.init(rawValue:)) ?? .percent,
                 corporateBBB3YYieldUnit: text(statement, 19).flatMap(InterestRateUnit.init(rawValue:)) ?? .percent,
                 dataSource: source,
-                dataCutoffAt: optionalDouble(statement, 21).map(Date.init(timeIntervalSince1970:))
+                dataCutoffAt: optionalDouble(statement, 21).map(Date.init(timeIntervalSince1970:)),
+                isProvisionalClose: sqlite3_column_int(statement, 22) != 0
             ))
         }
         return values

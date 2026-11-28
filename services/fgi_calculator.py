@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Mapping, Sequence
 
@@ -21,6 +21,7 @@ class FGIComponent:
     #: component was carried forward on a provisional run.
     source_date: date | None = None
     is_fallback: bool = False
+    note: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         values: dict[str, Any] = {
@@ -29,6 +30,7 @@ class FGIComponent:
             "percentile": float(self.percentile),
             "score": float(self.score),
             "is_fallback": self.is_fallback,
+            "note": self.note,
         }
         if self.source_date is not None:
             values["source_date"] = self.source_date.isoformat()
@@ -83,13 +85,15 @@ class FGICalculationError(RuntimeError):
 
 
 class FGICalculator:
-    comparison_days = 252 * 5
+    # Acquisition budget, not the percentile window: at most 1,308 weekdays
+    # in five calendar years plus the 124-session S1 warm-up.
+    comparison_days = 1308
     required_warmup = comparison_days + 124
     input_fields = {
         "kospi_close", "new_high_count", "new_low_count", "eligible_kospi_count",
         "advances", "declines", "put_option_value", "call_option_value", "vkospi",
         "ktb_total_return_index", "government_bond_3y_yield", "corporate_aa_3y_yield",
-        "corporate_bbb_3y_yield",
+        "corporate_bbb_3y_yield", "kospi200_close",
     }
 
     def calculate(
@@ -101,42 +105,17 @@ class FGICalculator:
         data_cutoff_at: datetime,
         raw_snapshot_path: str,
     ) -> FGIResult:
-        daily = self._daily_rows(records)
-        ordered_dates = sorted(daily)
-        if target_date not in daily:
-            raise FGICalculationError("대상일 원자료가 없습니다.")
-        target_index = ordered_dates.index(target_date)
-        if target_index + 1 < self.required_warmup:
-            raise FGICalculationError(
-                f"5년 백분위와 S1 준비기간에 최소 {self.required_warmup} 거래일이 필요합니다; 현재 {target_index + 1}일"
-            )
-        raw_series = self._raw_component_series(ordered_dates, daily)
-        components: list[FGIComponent] = []
-        for code in ("S1", "S2", "S3", "S4", "S5", "S6", "S7"):
-            series = raw_series[code]
-            current = series[target_index]
-            if current is None:
-                raise FGICalculationError(f"{code} 대상일 원지표가 결측입니다.")
-            window = series[target_index - self.comparison_days + 1 : target_index + 1]
-            if len(window) != self.comparison_days or any(value is None for value in window):
-                raise FGICalculationError(f"{code} 최근 1,260거래일 원지표가 완전하지 않습니다.")
-            values = [value for value in window if value is not None]
-            percentile = average_rank_percentile(current, values)
-            score = Decimal(100) - percentile if code in {"S4", "S5", "S7"} else percentile
-            components.append(FGIComponent(code, current, percentile, min(Decimal(100), max(Decimal(0), score))))
-        unrounded = sum((component.score for component in components), Decimal(0)) / Decimal(7)
-        final_score = unrounded.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
-        sources = sorted({record.source for record in records if record.date == target_date and record.field in self.input_fields})
-        return FGIResult(
-            date=target_date,
-            fear_greed_score=final_score,
-            components=tuple(components),
-            status="final",
-            calculated_at=calculated_at,
-            data_cutoff_at=data_cutoff_at,
-            data_source="|".join(sources),
-            raw_snapshot_path=raw_snapshot_path,
+        return self.calculate_provisional(
+            records, target_date=target_date, calculated_at=calculated_at,
+            data_cutoff_at=data_cutoff_at, raw_snapshot_path=raw_snapshot_path,
         )
+
+    @staticmethod
+    def comparison_start(day: date) -> date:
+        try:
+            return day.replace(year=day.year - 5)
+        except ValueError:  # leap day
+            return day.replace(year=day.year - 5, day=28)
 
     def calculate_provisional(
         self,
@@ -154,25 +133,29 @@ class FGICalculator:
 
         Only the completeness of the inputs differs from `calculate`. A component
         the target day cannot produce carries its previous trading day's score
-        forward, and the run is abandoned rather than guessing when too much is
-        missing. Nothing here substitutes 50, 0, an interpolation, or a reduced
+        forward; when too much is missing, the previous whole index is held. Nothing here substitutes 50, 0, an interpolation, or a reduced
         denominator.
         """
 
         daily = self._daily_rows(records)
         target_row = self._partial_row(records, target_date, intraday=intraday)
-        if not target_row:
-            raise FGICalculationError("대상일 원자료가 없습니다.")
-        # The target day is deliberately allowed to be partial; every earlier day
-        # still has to be complete, because the 5-year window must be sound.
+        if target_date.weekday() >= 5:
+            raise FGICalculationError("휴장일에는 신규 지수를 산출하지 않습니다.")
+        if not target_row and previous_result is None:
+            raise FGICalculationError("대상일 원자료와 유지할 전 거래일 지수가 없습니다.")
+        # Keep partial sessions on the time axis. Dropping one field must never
+        # turn a 20-session return or a 125-session mean into a different period.
         daily[target_date] = target_row
         ordered_dates = sorted(daily)
         target_index = ordered_dates.index(target_date)
-        if target_index + 1 < self.required_warmup:
-            raise FGICalculationError(
-                f"5년 백분위와 S1 준비기간에 최소 {self.required_warmup} 거래일이 필요합니다; 현재 {target_index + 1}일"
-            )
-
+        start_date = self.comparison_start(target_date)
+        start_index = bisect_left(ordered_dates, start_date)
+        if not ordered_dates or ordered_dates[0] > start_date or start_index < 124:
+            raise FGICalculationError("최근 5년 비교기간과 그 이전 S1 124거래일 준비 이력이 필요합니다.")
+        if previous_result is not None and (
+            target_index == 0 or previous_result.date != ordered_dates[target_index - 1]
+        ):
+            raise FGICalculationError("승계할 결과가 직전 거래일 결과가 아닙니다.")
         raw_series = self._raw_component_series(ordered_dates, daily)
         previous_scores = {
             component.code: component for component in (previous_result.components if previous_result else ())
@@ -183,11 +166,10 @@ class FGICalculator:
         for code in ("S1", "S2", "S3", "S4", "S5", "S6", "S7"):
             series = raw_series[code]
             current = series[target_index]
-            window = series[target_index - self.comparison_days + 1 : target_index + 1]
+            window = series[start_index : target_index + 1]
             usable = (
                 current is not None
-                and len(window) == self.comparison_days
-                and all(value is not None for value in window)
+                and bool(window)
             )
             if usable:
                 values = [value for value in window if value is not None]
@@ -196,7 +178,15 @@ class FGICalculator:
                 components.append(FGIComponent(
                     code, current, percentile,
                     min(Decimal(100), max(Decimal(0), score)),
-                    source_date=target_date,
+                    source_date=(ordered_dates[target_index - 1]
+                                 if code == "S6" and target_date in self._bond_carry_dates else target_date),
+                    is_fallback=(code == "S5" and target_date in self._vkospi_backup_dates
+                                 or code == "S6" and target_date in self._bond_carry_dates),
+                    note=("KOSPI200 RV20 대체 · 잠정" if code == "S5" and target_date in self._vkospi_backup_dates
+                          else "국고채 TR 전 거래일 원자료 1회 승계" if code == "S6" and target_date in self._bond_carry_dates
+                          else ("다음 거래일 PCR 대기 · 잠정 보정" if target_date in self._s4_provisional_dates
+                                else "옵션 만기: " + ", ".join(self._expiry_kinds.get(target_date, ()))) if code == "S4" and target_date in self._expiry_kinds
+                          else None),
                 ))
                 continue
 
@@ -209,41 +199,29 @@ class FGICalculator:
             components.append(FGIComponent(
                 code, carried.raw_value, carried.percentile, carried.score,
                 source_date=carried.source_date or (previous_result.date if previous_result else None),
-                is_fallback=True,
+                is_fallback=True, note="결측 · 전 거래일 구성요소 점수 유지",
             ))
 
-        # v2.1 12항: 3개 이상 결측이면 신규 산출하지 않고 전 거래일 지수를 유지한다.
-        # 이 규칙은 그날의 공식 지수에 대한 것이다. 오늘의 장중·장 종료 후
-        # 잠정치는 Open API가 S4~S7을 아직 내놓지 않은 정상적인 시간대에 만들어
-        # 진다. 여기서 전일 지수 전체를 되풀이하면 당일 S1~S3를 수집한 의미가
-        # 사라지므로, 두 잠정 단계에서는 결측 구성요소만 전일 점수로 잇는다.
-        if len(missing) >= 3 and not (intraday or provisional_close):
-            if previous_result is None:
-                raise FGICalculationError(
-                    "결측 3개 이상이며 유지할 전 거래일 지수가 없습니다: " + ", ".join(missing)
-                )
-            return FGIResult(
-                date=target_date,
-                fear_greed_score=previous_result.fear_greed_score,
-                components=previous_result.components,
-                status="carried_forward",
-                calculated_at=calculated_at,
-                data_cutoff_at=data_cutoff_at,
-                data_source=previous_result.data_source,
-                raw_snapshot_path=raw_snapshot_path,
-                coverage=Decimal(0),
-            )
-        # v2.1 12항: S1·S3·S5 중 2개 이상 결측이면 신규 산출하지 않는다.
+        # Section 12 applies to every stage, including intraday. Never invent
+        # a new seven-component index when the spec says to hold the prior one.
         core_missing = [code for code in missing if code in {"S1", "S3", "S5"}]
-        if len(core_missing) >= 2:
-            raise FGICalculationError(
-                "핵심 구성요소(S1·S3·S5) 중 2개 이상이 결측이라 신규 산출하지 않습니다: "
-                + ", ".join(core_missing)
+        if len(missing) >= 3 or len(core_missing) >= 2:
+            if previous_result is None:
+                raise FGICalculationError("신규 산출 중단: 유지할 전 거래일 지수가 없습니다.")
+            held = tuple(FGIComponent(
+                c.code, c.raw_value, c.percentile, c.score,
+                c.source_date or previous_result.date, True, "결측 기준 초과 · 전 거래일 지수 유지",
+            ) for c in previous_result.components)
+            return FGIResult(
+                date=target_date, fear_greed_score=previous_result.fear_greed_score,
+                components=held, status="carried_forward", calculated_at=calculated_at,
+                data_cutoff_at=data_cutoff_at, data_source=previous_result.data_source,
+                raw_snapshot_path=raw_snapshot_path, coverage=Decimal(0),
             )
 
         unrounded = sum((component.score for component in components), Decimal(0)) / Decimal(7)
         final_score = unrounded.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
-        same_day = 7 - len(missing)
+        same_day = sum(not component.is_fallback for component in components)
         coverage = (Decimal(same_day) / Decimal(7) * 100).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
         sources = sorted({
             record.source for record in records
@@ -257,12 +235,14 @@ class FGICalculator:
                 missing,
                 # 8항 만기 보정과 9항 VKOSPI 백업은 그날을 잠정치로 만든다.
                 s4_provisional=(
-                    target_date in getattr(self, "_s4_provisional_dates", set())
+                    any(day in self._s4_provisional_dates for day in ordered_dates[max(0, target_index - 4):target_index + 1])
                     or target_date in getattr(self, "_vkospi_backup_dates", set())
                     # 공식 확정값이 아닌 원자료가 하나라도 쓰였으면 잠정치다.
                     or bool(getattr(self, "_unofficial_fields", set()))
+                    or provisional_close
                 ),
-                intraday=intraday,
+                intraday=(intraday or calculated_at.astimezone(SEOUL)
+                          < datetime.combine(target_date, time(18, 5), SEOUL)),
             ),
             calculated_at=calculated_at,
             data_cutoff_at=data_cutoff_at,
@@ -297,8 +277,8 @@ class FGICalculator:
     ) -> dict[str, Decimal]:
         """Target-day inputs, however few there are.
 
-        After the close only `final` records qualify, which is what keeps a live
-        quote from standing in for a closing value. An intraday run is the one
+        After the close `final` and `provisional_close` records qualify; live
+        quotes cannot stand in for closing values. An intraday run is the one
         place a live quote is the intended input, so it also admits
         `provisional_intraday` records -- and it can never write a final.
         """
@@ -323,15 +303,18 @@ class FGICalculator:
 
     def _daily_rows(self, records: Sequence[CollectorRecord]) -> dict[date, dict[str, Decimal]]:
         result: dict[date, dict[str, Decimal]] = {}
+        self._observed_expiry_kinds: dict[date, list[str]] = {}
         for record in records:
-            if record.field not in self.input_fields or record.status != "final" or record.value is None:
+            kinds = record.metadata.get("option_expiry_types")
+            if record.field in {"put_option_value", "call_option_value"} and isinstance(kinds, list) and kinds:
+                self._observed_expiry_kinds[record.date] = sorted(set(str(kind) for kind in kinds))
+            if record.field not in self.input_fields or record.date.weekday() >= 5:
                 continue
-            result.setdefault(record.date, {})[record.field] = record.value if isinstance(record.value, Decimal) else Decimal(str(record.value))
-        complete: dict[date, dict[str, Decimal]] = {}
-        for day, row in result.items():
-            if self.input_fields.issubset(row):
-                complete[day] = row
-        return complete
+            result.setdefault(record.date, {})
+            if record.status != "final" or record.value is None:
+                continue
+            result[record.date][record.field] = record.value if isinstance(record.value, Decimal) else Decimal(str(record.value))
+        return result
 
     def _vkospi_with_backup(
         self, ordered_dates: Sequence[date], daily: Mapping[date, Mapping[str, Decimal]]
@@ -381,24 +364,35 @@ class FGICalculator:
             self._bond_carry_dates.add(ordered_dates[index])
         return values
 
-    @staticmethod
-    def _option_expiry_dates(ordered_dates: Sequence[date]) -> set[date]:
+    def _option_expiry_dates(self, ordered_dates: Sequence[date]) -> set[date]:
         """KOSPI200 옵션 만기일. 위클리는 매주 목요일, 월물은 둘째 목요일이다.
 
         목요일이 휴장이면 만기는 직전 거래일로 앞당겨지므로, 달력상 목요일이
         아니라 그 시점의 실제 거래일을 만기일로 잡는다.
         """
 
+        self._expiry_kinds: dict[date, list[str]] = {}
         if not ordered_dates:
             return set()
         expiries: set[date] = set()
         first, last = ordered_dates[0], ordered_dates[-1]
-        thursday = first + timedelta(days=(3 - first.weekday()) % 7)
-        while thursday <= last:
-            position = bisect_right(ordered_dates, thursday) - 1
-            if position >= 0:
-                expiries.add(ordered_dates[position])
-            thursday += timedelta(days=7)
+        cursor = first
+        while cursor <= last:
+            monthly = cursor.weekday() == 3 and 8 <= cursor.day <= 14
+            weekly = (cursor.weekday() == 3 and cursor >= date(2019, 9, 23)
+                      or cursor.weekday() == 0 and cursor >= date(2023, 7, 31))
+            if monthly or weekly:
+                position = bisect_right(ordered_dates, cursor) - 1
+                if position >= 0:
+                    expiry = ordered_dates[position]
+                    expiries.add(expiry)
+                    kind = "monthly" if monthly else "weekly_monday" if cursor.weekday() == 0 else "weekly_thursday"
+                    self._expiry_kinds.setdefault(expiry, []).append(kind)
+            cursor += timedelta(days=1)
+        for day, kinds in getattr(self, "_observed_expiry_kinds", {}).items():
+            if day in ordered_dates:
+                expiries.add(day)
+                self._expiry_kinds[day] = kinds
         return expiries
 
     def _expiry_adjusted_pcr(
@@ -426,7 +420,7 @@ class FGICalculator:
             average = sum(prior, Decimal(0)) / Decimal(len(prior))
             variance = sum(((value - average) ** 2 for value in prior), Decimal(0)) / Decimal(len(prior) - 1)
             deviation = variance.sqrt()
-            if deviation == 0 or abs(raw_pcr[index] - average) < 3 * deviation:
+            if raw_pcr[index] == average or abs(raw_pcr[index] - average) < 3 * deviation:
                 continue
             previous = raw_pcr[index - 1]
             following = raw_pcr[index + 1] if index + 1 < len(raw_pcr) else None
@@ -490,12 +484,12 @@ class FGICalculator:
 
             series["S4"][index] = self._average(pcr, index, 5)
 
-            current_vkospi = row.get("vkospi")
+            current_vkospi = vkospi[index]
             ma50 = self._average(vkospi, index, 50)
             if current_vkospi is not None and ma50 not in (None, 0):
                 series["S5"][index] = current_vkospi / ma50
 
-            bond = row.get("ktb_total_return_index")
+            bond = bonds[index]
             if index >= 20 and close is not None and bond is not None:
                 past_close = closes[index - 20]
                 past_bond = bonds[index - 20]
@@ -506,8 +500,6 @@ class FGICalculator:
             aa = row.get("corporate_aa_3y_yield")
             bbb = row.get("corporate_bbb_3y_yield")
             if government is not None and aa is not None and bbb is not None:
-                government_bp = government * 100
-                aa_bp = aa * 100
-                bbb_bp = bbb * 100
-                series["S7"][index] = Decimal("0.5") * (aa_bp - government_bp) + Decimal("0.5") * (bbb_bp - aa_bp)
+                # Section 11: annual percentage points, not basis points.
+                series["S7"][index] = Decimal("0.5") * (aa - government) + Decimal("0.5") * (bbb - aa)
         return series

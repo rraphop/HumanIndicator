@@ -54,12 +54,12 @@ class ProvisionalCalculationTests(unittest.TestCase):
 
     def test_one_non_core_gap_still_produces_the_days_index(self) -> None:
         """12항: 1개 결측은 전일 점수를 유지하되 당일 지수를 정상 산출한다."""
-        result = self.provisional({"ktb_total_return_index"})
-        carried = next(component for component in result.components if component.code == "S6")
-        expected = next(component for component in self.previous.components if component.code == "S6")
+        result = self.provisional({"corporate_aa_3y_yield"})
+        carried = next(component for component in result.components if component.code == "S7")
+        expected = next(component for component in self.previous.components if component.code == "S7")
 
         self.assertEqual(result.status, "final")
-        self.assertEqual(result.carried_forward_codes, ("S6",))
+        self.assertEqual(result.carried_forward_codes, ("S7",))
         self.assertEqual(result.coverage, Decimal("85.7"))
         self.assertEqual(result.coverage_grade, "MEDIUM")
         self.assertEqual(carried.score, expected.score)
@@ -67,10 +67,10 @@ class ProvisionalCalculationTests(unittest.TestCase):
         self.assertTrue(carried.is_fallback)
 
     def test_two_gaps_downgrade_the_day_to_provisional(self) -> None:
-        result = self.provisional({"put_option_value", "ktb_total_return_index"})
+        result = self.provisional({"put_option_value", "corporate_aa_3y_yield"})
 
         self.assertEqual(result.status, "provisional_close")
-        self.assertEqual(result.carried_forward_codes, ("S4", "S6"))
+        self.assertEqual(result.carried_forward_codes, ("S4", "S7"))
         self.assertEqual(result.coverage, Decimal("71.4"))
         self.assertEqual(result.coverage_grade, "LOW")
 
@@ -83,7 +83,7 @@ class ProvisionalCalculationTests(unittest.TestCase):
 
     def test_three_gaps_hold_the_previous_trading_day_index(self) -> None:
         """12항: 3개 이상 결측이면 신규 산출하지 않고 전 거래일 지수를 유지한다."""
-        result = self.provisional({"put_option_value", "vkospi", "ktb_total_return_index"})
+        result = self.provisional({"put_option_value", "new_high_count", "corporate_aa_3y_yield"})
 
         self.assertEqual(result.status, "carried_forward")
         self.assertEqual(result.date, TARGET)
@@ -94,7 +94,7 @@ class ProvisionalCalculationTests(unittest.TestCase):
         records = [
             record for record in self.history
             if not (record.date == TARGET
-                    and record.field in {"put_option_value", "vkospi", "ktb_total_return_index"})
+                    and record.field in {"put_option_value", "new_high_count", "corporate_aa_3y_yield"})
         ]
         with self.assertRaises(FGICalculationError):
             self.calculator.calculate_provisional(
@@ -103,11 +103,12 @@ class ProvisionalCalculationTests(unittest.TestCase):
             )
 
     def test_two_missing_core_components_stop_the_calculation(self) -> None:
-        with self.assertRaises(FGICalculationError):
-            self.provisional({"advances", "vkospi"})
+        result = self.provisional({"advances", "vkospi", "kospi200_close"})
+        self.assertEqual(result.status, "carried_forward")
+        self.assertEqual(result.fear_greed_score, self.previous.fear_greed_score)
 
     def test_denominator_is_always_seven(self) -> None:
-        result = self.provisional({"ktb_total_return_index"})
+        result = self.provisional({"corporate_aa_3y_yield"})
         expected = sum((component.score for component in result.components), Decimal(0)) / Decimal(7)
 
         self.assertEqual(len(result.components), 7)
@@ -122,7 +123,7 @@ class ProvisionalCalculationTests(unittest.TestCase):
         with self.assertRaises(FGICalculationError):
             records = [
                 record for record in self.history
-                if not (record.date == TARGET and record.field == "vkospi")
+                if not (record.date == TARGET and record.field in {"vkospi", "kospi200_close"})
             ]
             empty(records, target_date=TARGET, calculated_at=NOW, data_cutoff_at=NOW,
                   raw_snapshot_path="fixture", previous_result=None)
@@ -182,13 +183,13 @@ class IntradayStageTests(unittest.TestCase):
                          "현재가가 모두 있으면 장중에도 승계가 필요 없다.")
         self.assertEqual(result.coverage, Decimal("100.0"))
 
-    def test_the_same_live_data_is_refused_as_a_closing_calculation(self) -> None:
-        """같은 원자료라도 장 종료 계산에서는 현재가를 마감값으로 쓰지 않는다."""
-        with self.assertRaises(FGICalculationError):
-            self.calculator.calculate_provisional(
-                self.live, target_date=TARGET, calculated_at=NOW, data_cutoff_at=NOW,
-                raw_snapshot_path="fixture", previous_result=self.previous, intraday=False,
-            )
+    def test_the_same_live_data_is_not_used_as_a_closing_calculation(self) -> None:
+        result = self.calculator.calculate_provisional(
+            self.live, target_date=TARGET, calculated_at=NOW, data_cutoff_at=NOW,
+            raw_snapshot_path="fixture", previous_result=self.previous, intraday=False,
+        )
+        self.assertEqual(result.status, "carried_forward")
+        self.assertEqual(result.fear_greed_score, self.previous.fear_greed_score)
 
     def test_intraday_stays_provisional_even_when_nothing_is_missing(self) -> None:
         result = self.calculator.calculate_provisional(

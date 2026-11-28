@@ -98,7 +98,9 @@ final class AppViewModel: ObservableObject {
 
     func refreshRemote(endpointText: String, into store: SnapshotStore) async {
         guard !isWorking, !isCheckingKRXOpenAPI else { return }
-        guard let endpoint = URL(string: endpointText), !endpointText.isEmpty else {
+        // 붙여 넣은 주소 끝의 공백·줄바꿈 때문에 정상 주소를 거부하지 않는다.
+        let trimmedEndpoint = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEndpoint.isEmpty, let endpoint = URL(string: trimmedEndpoint), endpoint.host != nil else {
             statusIsError = true
             statusMessage = "유효한 집계 API 주소를 입력하세요."
             return
@@ -144,12 +146,22 @@ final class AppViewModel: ObservableObject {
             }
             if !unresolved.isEmpty {
                 statusSeverity = .notice
-                statusMessage! += " · 자료 부족 \(unresolved.count)일(다음 계산 시 재시도): " + unresolved.joined(separator: ", ")
+                statusMessage! += " · 자료 부족 \(unresolved.count)일(다음 계산 시 재시도): "
+                    + Self.abbreviatedDayList(unresolved)
             }
         } catch {
             statusIsError = true
             statusMessage = "웹 자동 집계 실패: \(error.localizedDescription)"
         }
+    }
+
+    /// 날짜 목록이 길면 최근 날짜 몇 개만 적고 나머지는 개수로 줄인다.
+    /// 공백이 수십 일 쌓이면 배너 한 칸이 날짜로 화면을 덮었다.
+    static func abbreviatedDayList(_ days: [String], limit: Int = 5) -> String {
+        let sorted = days.sorted()
+        guard sorted.count > limit else { return sorted.joined(separator: ", ") }
+        let shown = sorted.suffix(limit).joined(separator: ", ")
+        return "\(shown) 외 \(sorted.count - limit)일"
     }
 
     /// 종합 대시보드의 자동계산. 인간지표 수집과 공포·탐욕 지수 계산을 이어서 돌린다.
@@ -248,7 +260,10 @@ final class AppViewModel: ObservableObject {
         enablePlaywright: Bool,
         into store: SnapshotStore
     ) async {
-        guard !isWorking, !isCheckingKRXOpenAPI else { return }
+        // 이전 실행을 따라가는 중(`isCalculatingFGI`)에도 새 작업기를 띄우지 않는다.
+        // 예약 URL이 그 사이에 들어오면 두 번째 관찰이 붙고, 먼저 끝난 쪽이
+        // 진행 표시를 내려 실행 중인 작업이 화면에서 사라졌다.
+        guard !isWorking, !isCalculatingFGI, !isCheckingKRXOpenAPI else { return }
         if useRawAPI && rawAPIEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             statusIsError = true
             statusMessage = "원자료 API 주소를 입력하거나 공개자료 우선을 선택하세요."
@@ -305,8 +320,10 @@ final class AppViewModel: ObservableObject {
                     "\(outcome.targetDate) 확정값이 이미 있어 재계산하지 않았습니다."
                 case "intraday_provisional", "provisional_intraday":
                     "\(outcome.targetDate) 장중 잠정치 계산과 그래프 갱신을 완료했습니다."
-                case "provisional_close":
+                case "provisional_close", "provisional_missing_data":
                     "\(outcome.targetDate) 장 종료 후 잠정치 계산과 그래프 갱신을 완료했습니다."
+                case "carried_forward":
+                    "\(outcome.targetDate)은 결측 항목이 기준을 넘어 전 거래일 지수를 유지했습니다."
                 default:
                     "\(outcome.targetDate) 확정치 계산과 그래프 갱신을 완료했습니다."
                 }
@@ -321,7 +338,8 @@ final class AppViewModel: ObservableObject {
                 fgiFailedItems = outcome.advisories
                 fgiFailedItemsTitle = outcome.advisoryTitle
                 fgiFailedItemsAreAdvisory = true
-                statusIsError = false
+                // 전일 지수 유지는 정상 산출이지만 새 값이 아니므로 성공(초록)과 구분한다.
+                statusSeverity = outcome.status == "carried_forward" ? .notice : .success
             } else if outcome.status == "awaiting_krx_publication" {
                 // KRX가 그 세션을 아직 싣지 않은 것뿐이다. 그 날은 이미 증권사
                 // 자료로 만든 잠정치로 서 있고, 공개되면 확정치로 바뀐다.
@@ -335,7 +353,8 @@ final class AppViewModel: ObservableObject {
             } else if outcome.status == "already_running" {
                 // This press did no work. Leave the gauge showing the run that
                 // is actually in flight and follow it instead of overwriting it.
-                statusIsError = true
+                // 고장이 아니라 이미 돌고 있다는 고지이므로 붉은 배너를 쓰지 않는다.
+                statusSeverity = .notice
                 statusMessage = outcome.failureMessage
                 await attachToActiveRun(into: store)
             } else {
@@ -428,6 +447,25 @@ final class AppViewModel: ObservableObject {
             fgiAutomaticScheduleStatus = "등록 실패"
             statusIsError = true
             statusMessage = error.localizedDescription
+        }
+    }
+
+    /// 예약 작업기가 읽는 설정 파일만 갱신한다.
+    ///
+    /// 원자료 API 주소·Playwright 허용은 LaunchAgent 내용과 무관하다. 예전에는
+    /// 주소 입력란의 글자 하나마다 launchctl을 여러 번 실행했다.
+    func saveAutomationSettings() {
+        let defaults = UserDefaults.standard
+        do {
+            try FGIAutomationService().setAutomaticCalculationEnabled(
+                defaults.object(forKey: "fgiAutomaticCalculationEnabled") as? Bool ?? true,
+                useRawAPI: defaults.bool(forKey: "fgiUseRawAPI"),
+                rawAPIEndpoint: defaults.string(forKey: "fgiRawAPIEndpoint") ?? "",
+                enablePlaywright: defaults.bool(forKey: "fgiEnablePlaywright")
+            )
+        } catch {
+            statusIsError = true
+            statusMessage = "자동 계산 설정을 저장하지 못했습니다: \(error.localizedDescription)"
         }
     }
 

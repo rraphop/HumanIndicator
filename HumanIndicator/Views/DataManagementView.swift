@@ -133,6 +133,12 @@ struct DataManagementView: View {
                     Text("버튼 한 번으로 공개 웹 자료를 집계하거나 로컬 파일·사용자 소유 API를 연결합니다.").foregroundStyle(.secondary)
                 }
 
+                // 결과 배너는 맨 위에 둔다. 긴 화면의 맨 아래에 있으면 버튼을
+                // 누른 뒤 결과가 화면 밖에 떠서, 아무 일도 없었던 것처럼 보였다.
+                if let message = viewModel.statusMessage {
+                    StatusBanner(message: message, severity: viewModel.statusSeverity)
+                }
+
                 SectionCard("지수 자동 계산", subtitle: "기본: 공개 다운로드·내부 조회 · 동일한 산식") {
                     HStack(spacing: 10) {
                         Button("최근 5년 원자료 초기 구축", systemImage: "calendar.badge.clock") {
@@ -279,7 +285,7 @@ struct DataManagementView: View {
                             Task { await viewModel.refreshFromPublicWeb(into: store) }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(viewModel.isWorking)
+                        .disabled(viewModel.isWorking || viewModel.isCheckingKRXOpenAPI)
                         if viewModel.isWorking { ProgressView().controlSize(.small) }
                         Spacer()
                         Text("클릭할 때 최신 자료 반영").foregroundStyle(.secondary)
@@ -294,11 +300,13 @@ struct DataManagementView: View {
                     HStack {
                         Button("파일 선택…", systemImage: "doc.badge.plus") { state.showingImporter = true }
                             .buttonStyle(.borderedProminent)
+                            // 다른 작업 중에는 가져오기가 조용히 무시되므로 미리 막는다.
+                            .disabled(viewModel.isWorking || viewModel.isCheckingKRXOpenAPI)
                         if viewModel.isWorking { ProgressView().controlSize(.small) }
                         Spacer()
                         Text("현재 \(snapshots.count)일 저장됨").foregroundStyle(.secondary)
                     }
-                    Text("원자료 CSV는 앱에 누적 저장됩니다. 최소 1,384거래일과 풋·콜 거래대금이 갖춰진 날짜만 S1~S7 및 최종 지수로 계산되며, 부족한 일수와 결측 항목은 가져오기 결과에 표시됩니다. KRX Open API가 정상 동작하면 별도 파일은 필요하지 않습니다.")
+                    Text("원자료 CSV는 앱에 누적 저장됩니다. 최근 5년 비교기간과 그 이전 124거래일 준비 이력을 확보한 뒤 S1~S7을 계산하며, 부족한 일수와 결측 항목은 가져오기 결과에 표시됩니다. KRX Open API가 정상 동작하면 별도 파일은 필요하지 않습니다.")
                         .font(.callout).foregroundStyle(.secondary)
                     Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
                         GridRow {
@@ -334,7 +342,11 @@ struct DataManagementView: View {
                             Task { await viewModel.refreshRemote(endpointText: endpoint, into: store) }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(viewModel.isWorking || endpoint.isEmpty)
+                        .disabled(
+                            viewModel.isWorking
+                                || viewModel.isCheckingKRXOpenAPI
+                                || endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
                         Spacer()
                     }
                     Button("저장된 Keychain 초기화…", systemImage: "trash") {
@@ -346,27 +358,19 @@ struct DataManagementView: View {
                 }
 
                 SectionCard("원자료 API (후순위)", subtitle: "선택 시 수집기만 교체 · S1~S7 산식은 동일") {
+                    // 아래 세 설정은 예약 작업기가 읽는 설정 파일에만 영향을 준다.
+                    // LaunchAgent는 바뀌지 않으므로 launchctl을 다시 돌리지 않는다.
                     Toggle("입력한 원자료 API 사용", isOn: $useRawAPI)
-                        .onChange(of: useRawAPI) { _, _ in
-                            Task { await viewModel.configureAutomaticCalculation(enabled: automaticCalculationEnabled, into: store) }
-                        }
+                        .onChange(of: useRawAPI) { _, _ in viewModel.saveAutomationSettings() }
                     TextField("https://example.com/api/kospi-fgi-raw?date={date}", text: $rawAPIEndpoint)
                         .textFieldStyle(.roundedBorder)
                         .disabled(!useRawAPI)
-                        .onChange(of: rawAPIEndpoint) { _, _ in
-                            Task { await viewModel.configureAutomaticCalculation(enabled: automaticCalculationEnabled, into: store) }
-                        }
+                        .onChange(of: rawAPIEndpoint) { _, _ in viewModel.saveAutomationSettings() }
                     Toggle("로그인된 KRX Playwright 프로필 허용", isOn: $enablePlaywright)
                         .disabled(useRawAPI)
-                        .onChange(of: enablePlaywright) { _, _ in
-                            Task { await viewModel.configureAutomaticCalculation(enabled: automaticCalculationEnabled, into: store) }
-                        }
+                        .onChange(of: enablePlaywright) { _, _ in viewModel.saveAutomationSettings() }
                     Text("기존 ‘집계 API’는 계산된 점수를 가져오는 기능입니다. 이 입력란은 date·field·value·status 원자료 배열을 받아 앱의 동일한 계산기로 다시 계산합니다. 계산된 fear_greed_score만 반환하는 API는 거부합니다. Keychain 토큰이 필요한 원자료 API는 수동 실행에서만 토큰을 일회성으로 전달합니다.")
                         .font(.caption).foregroundStyle(.secondary)
-                }
-
-                if let message = viewModel.statusMessage {
-                    StatusBanner(message: message, severity: viewModel.statusSeverity)
                 }
 
                 SectionCard("개인정보와 저장 정책") {

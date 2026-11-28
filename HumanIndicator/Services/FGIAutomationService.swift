@@ -15,19 +15,27 @@ struct FGIAutomationOutcome {
     /// 승인 거부를 돌려보낸 자료원의 이름. 같은 코드와 같은 HTTP 상태가 KRX와
     /// 증권사 양쪽에서 오므로, 이것이 있어야 어느 쪽을 손봐야 하는지 적을 수 있다.
     let rejectedSources: [String]
+    /// 서버가 실제로 반환한 거부 사유. 공통 알림에도 직접 표시한다.
+    let rejectionReasons: [String]
     /// Notes from a run that still produced a value: inputs the exchange has not
     /// published yet, brokerage stand-ins, and genuine outliers. They are not
     /// collection failures and must not be titled as such.
     let advisories: [String]
     let rawOutput: String
 
+    /// 값을 만들어 낸 실행. v2.1 12항의 전 거래일 지수 유지와 결측 잠정치도
+    /// 산식이 정한 정상 결과이므로 실패로 알리지 않는다. 누락 거래일 계산과
+    /// 초기 구축은 마지막 날의 상태를 그대로 돌려주므로 이 상태들이 실제로 온다.
     var succeeded: Bool {
-        ["final", "already_final", "provisional_close", "intraday_provisional"].contains(status)
+        [
+            "final", "already_final", "provisional_close", "intraday_provisional",
+            "provisional_intraday", "provisional_missing_data", "carried_forward",
+        ].contains(status)
     }
 
-    /// True for the two tiers KRX has not confirmed yet.
+    /// True for the tiers KRX has not confirmed yet.
     var isProvisional: Bool {
-        ["provisional_close", "intraday_provisional", "provisional_intraday"].contains(status)
+        ["provisional_close", "intraday_provisional", "provisional_intraday", "provisional_missing_data"].contains(status)
     }
 
     /// Title for the advisory list. A run that succeeded on brokerage values is
@@ -35,7 +43,7 @@ struct FGIAutomationOutcome {
     var advisoryTitle: String {
         switch status {
         case "intraday_provisional", "provisional_intraday": "장중이라 KRX 확정자료 공개 전인 항목"
-        case "provisional_close": "KRX 확정자료 공개 전인 항목"
+        case "provisional_close", "provisional_missing_data": "KRX 확정자료 공개 전인 항목"
         default: "확인이 필요한 항목"
         }
     }
@@ -62,12 +70,15 @@ struct FGIAutomationOutcome {
             // 거부한 곳이 증권사면 조치할 곳도 증권사다. KRX 인증키를 확인하라고
             // 적으면 멀쩡한 키를 다시 저장하며 하루를 보내게 된다.
             let names = rejectedSources.joined(separator: ", ")
+            let detail = rejectionReasons.isEmpty
+                ? "서버가 상세 거부 사유를 제공하지 않았습니다."
+                : "거부 사유: \(rejectionReasons.joined(separator: "; "))."
             if apiHTTPStatuses.contains(403) {
-                reason = "\(names) 접근이 거부되었습니다(HTTP 403). 아래 거부 사유를 보고 허용 IP 목록과 앱 승인 상태를 확인하세요"
+                reason = "\(names) 접근이 거부되었습니다(HTTP 403). \(detail) 허용 IP 목록과 앱 승인 상태를 확인하세요"
             } else if apiHTTPStatuses.contains(401) {
                 reason = "\(names)에 저장한 자격증명이 거부되었습니다(HTTP 401). 앱 키와 시크릿을 다시 저장한 뒤 재시도하세요"
             } else {
-                reason = "\(names) 인증 요청이 거부되었습니다. 아래 거부 사유를 확인하세요"
+                reason = "\(names) 인증 요청이 거부되었습니다. \(detail)"
             }
         } else if failureCodes.contains("collector_api_authorization_required") {
             if apiHTTPStatuses.contains(401) {
@@ -107,8 +118,11 @@ struct FGIAutomationOutcome {
         switch status {
         case "final": "계산 완료"
         case "already_final": "기존 확정값 사용"
-        case "provisional_close": "장 종료 후 잠정치"
+        case "provisional_close", "provisional_missing_data": "장 종료 후 잠정치"
         case "intraday_provisional", "provisional_intraday": "장중 잠정치"
+        case "carried_forward": "전 거래일 지수 유지"
+        case "skipped": "KRX 휴장일"
+        case "raw_final": "원자료 구축 완료"
         case "validation_failed": "원자료 검증 실패"
         case "collection_failed": "원자료 수집 실패"
         case "collector_auth_required": "KRX 로그인 필요"
@@ -577,12 +591,16 @@ struct FGIAutomationService {
         process.standardError = error
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             return (-1, error.localizedDescription)
         }
-        let outputText = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let errorText = String(data: error.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        // 파이프를 먼저 비운다. `launchctl print` 출력이 파이프 버퍼를 넘으면
+        // 종료를 먼저 기다리는 쪽과 쓰기를 기다리는 쪽이 서로 멈춘다.
+        let outputData = output.fileHandleForReading.readDataToEndOfFile()
+        let errorData = error.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let outputText = String(data: outputData, encoding: .utf8) ?? ""
+        let errorText = String(data: errorData, encoding: .utf8) ?? ""
         let message = [errorText, outputText]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty } ?? "launchctl 종료 코드 \(process.terminationStatus)"
@@ -619,7 +637,7 @@ struct FGIAutomationService {
     static func parseOutcome(_ output: String, fallbackError: String, exitCode: Int32) throws -> FGIAutomationOutcome {
         guard let data = output.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw FGIAutomationError.invalidOutput(fallbackError.isEmpty ? output : fallbackError)
+            throw FGIAutomationError.invalidOutput(conciseProcessError(fallbackError.isEmpty ? output : fallbackError))
         }
         let targetDate = object["date"] as? String ?? "-"
         let status = object["status"] as? String ?? (exitCode == 0 ? "ok" : "failed")
@@ -634,6 +652,7 @@ struct FGIAutomationService {
         var coveredFields = Set<String>()
         var apiHTTPStatuses = Set<Int>()
         var rejectedSources: [String] = []
+        var rejectionReasons: [String] = []
 
         for failure in failures {
             let collector = failure["collector"] as? String ?? failure["source"] as? String ?? "source"
@@ -652,7 +671,11 @@ struct FGIAutomationService {
                 : collectorName(collector)
             // 자료원이 스스로 밝힌 거부 사유는 우리가 지어낸 어떤 안내보다 정확하다.
             // 범주 이름이 이미 그 자료원을 부르고 있으면 이름을 두 번 적지 않는다.
-            if let serverReason = details?["server_reason"] as? String, !serverReason.isEmpty {
+            if let serverReason = (details?["server_reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !serverReason.isEmpty {
+                if code == "collector_api_authorization_required" {
+                    let reason = "\(rejectingSourceName(collector)) · \(serverReason)"
+                    if !rejectionReasons.contains(reason) { rejectionReasons.append(reason) }
+                }
                 collectorLabel = collectorLabel == rejectingSourceName(collector)
                     ? serverReason
                     : "\(collectorLabel) · \(serverReason)"
@@ -704,6 +727,7 @@ struct FGIAutomationService {
             pendingScore: pendingScore,
             pendingStatus: pendingStatus,
             rejectedSources: rejectedSources,
+            rejectionReasons: rejectionReasons,
             advisories: advisoryNotes(issues, runStatus: status),
             rawOutput: output
         )
@@ -716,9 +740,23 @@ struct FGIAutomationService {
         guard let data = output.data(using: .utf8),
               let outcome = try? JSONDecoder().decode(KRXOpenAPICheckOutcome.self, from: data),
               outcome.services.count == KRXOpenAPIServiceCheck.pendingServices.count else {
-            throw FGIAutomationError.invalidOutput(fallbackError.isEmpty ? output : fallbackError)
+            throw FGIAutomationError.invalidOutput(conciseProcessError(fallbackError.isEmpty ? output : fallbackError))
         }
         return outcome
+    }
+
+    /// 자식 프로세스가 JSON 대신 남긴 오류를 배너에 맞게 줄인다.
+    ///
+    /// Python 예외는 수십 줄의 트레이스백으로 오는데, 사용자가 읽을 수 있는 것은
+    /// 마지막 줄의 예외 이름과 메시지뿐이다. 통째로 배너에 올리면 화면을 덮는다.
+    static func conciseProcessError(_ text: String, limit: Int = 300) -> String {
+        let lines = text
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard let last = lines.last else { return "출력이 비어 있습니다." }
+        let message = text.contains("Traceback (most recent call last)") ? last : lines.joined(separator: " ")
+        return message.count > limit ? String(message.prefix(limit)) + "…" : message
     }
 
     private static func failureCategory(code: String, httpStatus: Int?, collector: String) -> String {
@@ -795,7 +833,7 @@ struct FGIAutomationService {
     }
 
     private static func advisoryLabel(_ issueStatus: String, runStatus: String) -> String? {
-        let provisionalRun = ["provisional_close", "intraday_provisional", "provisional_intraday"]
+        let provisionalRun = ["provisional_close", "intraday_provisional", "provisional_intraday", "provisional_missing_data"]
             .contains(runStatus)
         return switch issueStatus {
         case "provisional_intraday", "provisional_close": "잠정"

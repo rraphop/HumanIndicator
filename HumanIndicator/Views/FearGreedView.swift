@@ -41,6 +41,9 @@ struct FearGreedView: View {
     @State private var historyMagnificationStartDays: Double?
     @State private var historyDragStartPosition: Date?
     @State private var didInitializeHistoryViewport = false
+    /// 캐시는 첫 화면이 그려진 뒤 `.task`에서 채워진다. 그 전에 '데이터 없음'을
+    /// 보이면 화면을 열 때마다 빈 상태가 잠깐 깜박인다.
+    @State private var didLoadHistory = false
 
     /// Settled derivations, refreshed only when the data changes. Reading them
     /// straight from `snapshots` re-scanned thousands of sessions on every hover,
@@ -92,6 +95,9 @@ struct FearGreedView: View {
                     let detail = selectedSnapshot ?? current
                     componentSection(detail)
                     sourceSection(detail)
+                } else if !didLoadHistory {
+                    ProgressView("이력을 불러오는 중…")
+                        .frame(maxWidth: .infinity, minHeight: 320)
                 } else {
                     EmptyDataView(title: "공포·탐욕 데이터가 없습니다", message: "KRX 인증키를 저장했다면 ‘지수계산’을 누르세요. 최초 5년 이력이 필요하면 데이터 관리에서 ‘최근 5년 원자료 초기 구축’을 실행하세요. CSV 가져오기는 선택 기능입니다.")
                 }
@@ -124,10 +130,23 @@ struct FearGreedView: View {
             // onAppear ran before this cache existed, leaving the scroll position
             // at "now" -- outside the data -- so the line had nothing to draw.
             initializeHistoryViewportIfNeeded(historyCache)
+            didLoadHistory = true
         }
         .navigationTitle("KOSPI 공포·탐욕")
         .fileExporter(isPresented: $exportState.exporting, document: exportState.document,
-                      contentType: exportState.type, defaultFilename: exportState.name) { _ in }
+                      contentType: exportState.type, defaultFilename: exportState.name) { result in
+            // 저장 실패를 버리면 파일이 만들어졌는지 알 길이 없다. 취소는 알리지 않는다.
+            switch result {
+            case .success(let url):
+                viewModel.statusIsError = false
+                viewModel.statusMessage = "\(url.lastPathComponent)로 내보냈습니다."
+            case .failure(let error as CocoaError) where error.code == .userCancelled:
+                break
+            case .failure(let error):
+                viewModel.statusIsError = true
+                viewModel.statusMessage = "내보내기 실패: \(error.localizedDescription)"
+            }
+        }
     }
 
     private var header: some View {
@@ -546,7 +565,11 @@ struct FearGreedView: View {
     /// identical to the latest one and the numbers below appear simply wrong.
     @ViewBuilder
     private func selectedDateBanner(_ snapshot: MarketSnapshot) -> some View {
-        let isPinned = pinnedHistoryDate != nil
+        // 아래 차트에서 지수가 없는 날(예: 5년 준비 기간의 KOSPI 봉)을 누르면
+        // 고정은 됐지만 보여 줄 값이 없다. 그때 최신일을 '고정'으로 표시하면
+        // 고른 날의 구성요소처럼 읽히므로, 실제로 찾은 날만 고정으로 다룬다.
+        let isPinned = selectedSnapshot != nil
+        let pinnedWithoutValue = pinnedHistoryDate != nil && selectedSnapshot == nil
         HStack(spacing: 8) {
             Label(
                 "\(snapshot.dayKey) 기준\(isPinned ? "" : " · 최신 표시일")",
@@ -554,6 +577,11 @@ struct FearGreedView: View {
             )
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(isPinned ? .orange : .secondary)
+            if pinnedWithoutValue, let pinnedHistoryDate {
+                Text("선택한 \(DateKey.make(pinnedHistoryDate))에는 공포·탐욕 값이 없습니다")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
             if let score = snapshot.fearGreedScore {
                 Text("\(score, specifier: "%.1f")")
                     .font(.subheadline.weight(.bold).monospacedDigit())
@@ -575,7 +603,7 @@ struct FearGreedView: View {
                     .foregroundStyle(.yellow)
             }
             Spacer()
-            if isPinned {
+            if pinnedHistoryDate != nil {
                 Button("최신으로", systemImage: "arrow.uturn.right") {
                     pinnedHistoryDate = nil
                 }
@@ -631,7 +659,9 @@ struct FearGreedView: View {
                     BarMark(x: .value("점수", metric.score), y: .value("구성요소", metric.name))
                         .foregroundStyle(.orange.gradient)
                         .annotation(position: .trailing) {
-                            Text(metric.weight.map { "\(Int(metric.score))점 · 가중치 \(Int($0 * ($0 <= 1 ? 100 : 1)))%" } ?? "\(Int(metric.score))점")
+                            // 정수로 자르면 99.96이 99점으로 보이고, 막대 길이와
+                            // 위 최종 지수(소수 첫째 자리)와도 맞지 않는다.
+                            Text(Self.componentAnnotation(metric))
                                 .font(.caption2)
                         }
                 }
@@ -648,6 +678,14 @@ struct FearGreedView: View {
                 }
             }
         }
+    }
+
+    /// 구성요소 막대 옆 표시. 점수는 소수 첫째 자리, 가중치는 반올림한 백분율.
+    static func componentAnnotation(_ metric: ComponentMetric) -> String {
+        let score = "\(metric.score.formatted(.number.precision(.fractionLength(1))))점"
+        guard let weight = metric.weight else { return score }
+        let percent = weight <= 1 ? weight * 100 : weight
+        return "\(score) · 가중치 \(percent.formatted(.number.precision(.fractionLength(0...1))))%"
     }
 
     private var formulaSummary: some View {
@@ -683,7 +721,7 @@ struct FearGreedView: View {
             }
 
             Divider()
-            Text("백분위 P = (평균순위 − 0.5) ÷ 1,260 × 100. 각 원지표를 최근 1,260거래일의 P(0~100)로 변환하고, 동순위는 평균순위를 사용합니다.")
+            Text("백분위 P = (평균순위 − 0.5) ÷ N × 100. 최근 5년의 거래일 자료와 당일 값을 비교하며, N은 해당 지표의 유효 관측 수입니다. 동순위는 평균순위를 사용합니다.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Text("S1·S2·S3·S6은 P, 공포형 지표인 S4·S5·S7은 100 − P를 점수로 사용합니다.")

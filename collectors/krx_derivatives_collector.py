@@ -43,12 +43,15 @@ class KRXDerivativesCollector:
         put_contracts = call_contracts = 0
         expiries: set[str] = set()
         accepted_rows = 0
+        expiry_types: set[str] = set()
         for row in rows:
             raw_date = first_value(row, ["TRD_DD", "BAS_DD", "거래일", "기준일자", "일자"])
             if raw_date is not None and parse_source_date(raw_date, source="KRX") != target_date:
                 continue
             product = str(first_value(row, ["PROD_NM", "기초자산명", "상품명", "ISU_NM"]) or "")
             if product and not ("KOSPI 200" in product.upper() or "코스피200" in product.replace(" ", "")):
+                continue
+            if "MINI" in product.upper() or "미니" in product:
                 continue
             option_type = str(first_value(row, ["RGHT_TP_NM", "CALL_PUT_DVSN_NM", "권리유형", "콜풋구분"]) or "")
             name = str(first_value(row, ["ISU_NM", "종목명"]) or "")
@@ -75,6 +78,10 @@ class KRXDerivativesCollector:
             accepted_rows += 1
             if expiry:
                 expiries.add(expiry)
+                compact_expiry = "".join(character for character in expiry if character.isdigit())
+                if compact_expiry == target_date.strftime("%Y%m%d"):
+                    weekly = "위클리" in product + name or "WEEK" in (product + name).upper()
+                    expiry_types.add("weekly" if weekly else "monthly")
         if accepted_rows == 0 or put_contracts == 0 or call_contracts == 0:
             raise CollectorError(
                 "collector_schema_changed",
@@ -87,6 +94,8 @@ class KRXDerivativesCollector:
         metadata = {
             "aggregation": "all_expiries_all_strikes_trade_value",
             "expiry_count": len(expiries),
+            "option_expiry_types": sorted(expiry_types),
+            "observed_expiry_dates": sorted(expiries),
             "put_rows": put_contracts,
             "call_rows": call_contracts,
         }

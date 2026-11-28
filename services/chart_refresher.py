@@ -25,23 +25,21 @@ class ChartRefresher:
 
     def refresh(self, raw_records: Sequence[CollectorRecord] | None = None) -> date:
         stored_rows = self.writer.read_csv(self.writer.results_path)
-        rows = [row for row in stored_rows if row.get("status") == "final"]
-        if not rows:
-            raise ChartRefreshError("그래프에 반영할 final 결과가 없습니다.")
-        rows.sort(key=lambda row: row["date"])
-        # 확정 이력은 한 번 저장되면 바뀌지 않는다. 내용이 같은데도 전체 CSV를
-        # 지우고 다시 쓰면 앱 DB까지 전 기간이 갱신된 것처럼 보여 차트가 통째로
-        # 다시 만들어진다. 실제 확정 이력이 달라졌을 때만 캐시를 교체한다.
+        rows = sorted((row for row in stored_rows if row.get("status") == "final"), key=lambda row: row["date"])
+        displayable = self._app_database_rows(stored_rows)
+        if not displayable:
+            raise ChartRefreshError("그래프에 반영할 산출 결과가 없습니다.")
+        latest_result_date = date.fromisoformat(displayable[-1]["date"])
+        records = self.writer.load_raw_records() if raw_records is None else raw_records
+        observed = {r.date for r in records if r.value is not None
+                    and r.status in {"final", "provisional_close", "provisional_intraday"}}
+        holding = displayable[-1].get("status") == "carried_forward" and any(day < latest_result_date for day in observed)
+        if latest_result_date not in observed and not holding:
+            raise ChartRefreshError(f"그래프 결과의 대상일 원자료가 없습니다: {latest_result_date}")
+        # Section 12 permits incomplete raw for a final result. Do not impose a
+        # second contradictory completeness policy here. Validate before writing.
         if self.writer.read_csv(self.cache_path) != rows:
             ResultWriter.write_csv_atomic(self.cache_path, RESULT_COLUMNS, rows)
-        latest_result_date = date.fromisoformat(rows[-1]["date"])
-        latest_raw_date = self._latest_complete_raw_date(raw_records)
-        # During a catch-up run, raw records can legitimately be ahead of the
-        # latest calculated result. Reject only a result newer than its source.
-        if latest_raw_date < latest_result_date:
-            raise ChartRefreshError(
-                f"그래프 마지막 날짜({latest_result_date})와 원자료 마지막 final 날짜({latest_raw_date})가 다릅니다."
-            )
         if self.app_database_path:
             # 확정치 캐시(CSV)와 달리 앱에는 잠정치도 넘긴다. 앱이 그 단계를
             # 표시할 수 있어야 장중·장 종료 후 값이 화면에 나온다. 확정된 날을
@@ -50,7 +48,7 @@ class ChartRefresher:
                 self._upsert_app_database(row)
             self._upsert_kospi_candles()
         reread = self.writer.read_csv(self.cache_path)
-        if not reread or date.fromisoformat(reread[-1]["date"]) != latest_result_date:
+        if reread != rows:
             raise ChartRefreshError("그래프 캐시의 최신 표시 날짜 검증에 실패했습니다.")
         return latest_result_date
 
@@ -63,7 +61,7 @@ class ChartRefresher:
         order, with the ones it has no rendering for left out.
         """
 
-        displayable = {"final", "provisional_close", "intraday_provisional"}
+        displayable = {"final", "provisional_close", "intraday_provisional", "carried_forward"}
         rows = [row for row in stored_rows if row.get("status") in displayable]
         rows.sort(key=lambda row: row["date"])
         return rows
@@ -195,6 +193,7 @@ class ChartRefresher:
                 # 날짜를 대상일로 덮으면 완성도와 '전일 승계' 안내가 모두 틀린다.
                 "sourceDate": item.get("source_date") or row["date"],
                 "source": row["data_source"],
+                "note": item.get("note") or ("결측 · 전 거래일 점수 유지" if item.get("is_fallback") else None),
             }
             for item in components
         ]
@@ -238,7 +237,7 @@ class ChartRefresher:
                     WHERE excluded.day_key > fear_greed_stage_snapshots.day_key
                        OR (excluded.day_key = fear_greed_stage_snapshots.day_key
                            AND COALESCE(excluded.calculated_at, 0)
-                               > COALESCE(fear_greed_stage_snapshots.calculated_at, 0))""",
+                               >= COALESCE(fear_greed_stage_snapshots.calculated_at, 0))""",
                     (
                         stage, row["date"], timestamp, float(row["fear_greed_score"]),
                         status, calculated_at, cutoff, row["data_source"],

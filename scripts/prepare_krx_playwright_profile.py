@@ -14,8 +14,7 @@ def main() -> int:
     except ImportError:
         print("Playwright가 설치되어 있지 않습니다: python3 -m pip install playwright && playwright install chromium")
         return 2
-    project_root = Path(__file__).resolve().parents[1]
-    profile = Path(os.environ.get("KOSPI_FGI_PLAYWRIGHT_PROFILE", project_root / "data" / "playwright_profile")).resolve()
+    profile = Path(os.environ.get("KOSPI_FGI_PLAYWRIGHT_PROFILE", Path.home() / "Library" / "Application Support" / "HumanIndicator" / "KOSPIFGI" / "playwright_profile")).resolve()
     profile.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
         context = playwright.chromium.launch_persistent_context(str(profile), headless=False)

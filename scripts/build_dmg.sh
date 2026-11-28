@@ -210,6 +210,17 @@ sys.exit(0 if re.search(paths, state, re.MULTILINE) else 1)
     exit 1
   fi
 
+  # Unregister and remove packaging copies before the final registration.
+  # On macOS 27, unregistering a temporary copy with the production identifier
+  # after registering the installed app can mark that installed record
+  # launch-disabled. The DMG and verified installed copy already exist here.
+  for bundle in "$PACKAGE_TEMP"/**/*.app(N/); do
+    "$LSREGISTER" -u "$bundle" >/dev/null 2>&1 || true
+  done
+  for bundle in "$PACKAGE_TEMP"/**/*.app(N/); do
+    /bin/rm -rf "$bundle"
+  done
+
   # Register exactly once. Do not restart lsd after this line: doing so and
   # force-registering again is itself enough to create a duplicate record on
   # the affected macOS beta.
@@ -277,6 +288,10 @@ else
     -target arm64-apple-macosx14.0 "${SOURCE_FILES[@]}" -framework Security -lsqlite3 \
     -o "$APP_PATH/Contents/MacOS/HumanIndicator"
   /bin/cp "$PROJECT_ROOT/Packaging/Info.plist" "$APP_PATH/Contents/Info.plist"
+  ICONSET="$PACKAGE_TEMP/AppIcon.iconset"
+  /bin/mkdir -p "$ICONSET" "$APP_PATH/Contents/Resources"
+  /bin/cp "$PROJECT_ROOT"/HumanIndicator/Resources/Assets.xcassets/AppIcon.appiconset/*.png "$ICONSET/"
+  /usr/bin/iconutil -c icns "$ICONSET" -o "$APP_PATH/Contents/Resources/AppIcon.icns"
 fi
 
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $MARKET_NAME" "$APP_PATH/Contents/Info.plist"
@@ -390,6 +405,9 @@ for attempt in 1 2 3 4 5; do
   fi
 done
 ATTACHED_DEVICE=""
+# Finder can enqueue a registration after the pre-detach unregister. Remove
+# that stale mounted-path record again now that the volume is actually gone.
+"$LSREGISTER" -u "$MOUNT_DIR/$INSTALL_APP_NAME" >/dev/null 2>&1 || true
 /usr/bin/hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 \
   -o "$TEMP_DMG" >/dev/null
 /usr/bin/ditto "$TEMP_DMG" "$DMG_PATH"

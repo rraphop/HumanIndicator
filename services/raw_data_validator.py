@@ -9,9 +9,8 @@ from collectors.base import CollectorRecord
 from .trading_calendar import SEOUL, TradingCalendar
 
 
-# KOSPI200 종가는 VKOSPI 결측 시 실현변동성 대체를 구현할 때만 필요하다.
-# 현재 정식 계산은 VKOSPI가 final인 날만 허용하므로 템플릿에 없는
-# kospi200_close를 무조건 요구해 정상 CSV를 막지 않는다.
+# KOSPI200 종가는 VKOSPI 결측 시 20일 실현변동성 대체에 사용한다.
+# VKOSPI가 있으면 선택 항목이며, 대체값을 쓴 결과는 잠정 상태를 유지한다.
 REQUIRED_FIELDS = {
     "kospi_close",
     "new_high_count",

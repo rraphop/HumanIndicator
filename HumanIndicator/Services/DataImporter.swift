@@ -13,6 +13,7 @@ enum DataImportError: LocalizedError {
     case unreadableData
     case missingRecords
     case duplicateColumn(String)
+    case invalidValue(String)
     case invalidDate
     case sqlite(String)
 
@@ -22,6 +23,7 @@ enum DataImportError: LocalizedError {
         case .unreadableData: "파일을 읽을 수 없습니다."
         case .missingRecords: "날짜와 지표 값 또는 게시물 본문이 있는 행을 찾지 못했습니다."
         case .duplicateColumn(let name): "같은 의미의 열이 중복되어 있습니다: \(name)"
+        case .invalidValue(let field): "숫자 또는 단위가 올바르지 않습니다: \(field)"
         case .invalidDate: "날짜 형식을 해석할 수 없습니다."
         case .sqlite(let message): "SQLite 읽기 실패: \(message)"
         }
@@ -49,12 +51,32 @@ struct DataImporter {
         try parseJSON(data, sourceLabel: "원격 집계 API")
     }
 
+    /// 한국어 Excel의 기본 'CSV' 저장은 CP949(EUC-KR 확장)다.
+    static let koreanWindowsEncoding = String.Encoding(
+        rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.dosKorean.rawValue))
+    )
+
+    /// UTF-8(BOM 포함) → BOM이 있는 UTF-16 → CP949 순으로 읽는다. BOM 없는
+    /// UTF-16 시도는 CP949 바이트를 엉뚱한 글자로 '성공'시킬 수 있어 하지 않는다.
+    static func decodeCSVText(_ data: Data) -> String? {
+        if let text = String(data: data, encoding: .utf8) { return text }
+        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]),
+           let text = String(data: data, encoding: .utf16) {
+            return text
+        }
+        return String(data: data, encoding: koreanWindowsEncoding)
+    }
+
     private func parseCSV(_ data: Data) throws -> ImportResult {
-        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else {
+        guard let text = Self.decodeCSVText(data) else {
             throw DataImportError.unreadableData
         }
         let rows = CSVParser.rows(text)
         guard let header = rows.first, !header.isEmpty else { throw DataImportError.missingRecords }
+        var columns = Set<String>()
+        for column in header where !columns.insert(normalize(column)).inserted {
+            throw DataImportError.duplicateColumn(column)
+        }
         let dictionaries = rows.dropFirst().map { values -> [String: Any] in
             var row: [String: Any] = [:]
             for (index, column) in header.enumerated() where values.indices.contains(index) {
@@ -159,6 +181,7 @@ struct DataImporter {
     }
 
     private func records(from rows: [[String: Any]], defaultSource: String) throws -> [ImportedRecord] {
+        try validateInputs(rows)
         if rows.contains(where: { string($0, aliases: ["content", "text", "body", "본문", "내용"]) != nil }) {
             let posts = rows.compactMap { row -> LocalPost? in
                 guard let content = string(row, aliases: ["content", "text", "body", "본문", "내용"]),
@@ -233,9 +256,9 @@ struct DataImporter {
                 components: calculatedScore == nil ? importedComponents : calculated?.components,
                 fearGreedStatus: calculatedScore == nil ? importedStatus : calculated?.status,
                 fearGreedCalculatedAt: calculated?.calculatedAt
-                    ?? date(row, aliases: ["calculatedat", "calculated_at", "calculationtimestampkst", "산출시각"]),
+                    ?? date(row, aliases: ["feargreedcalculatedat", "calculatedat", "calculated_at", "calculationtimestampkst", "산출시각"]),
                 fearGreedDataCutoffAt: calculated?.dataCutoffAt
-                    ?? date(row, aliases: ["datacutoffat", "data_cutoff_at", "자료기준시각"])
+                    ?? date(row, aliases: ["feargreeddatacutoffat", "datacutoffat", "data_cutoff_at", "자료기준시각"])
             )
         }
     }
@@ -277,7 +300,8 @@ struct DataImporter {
             governmentBond3YYield: double(row, aliases: ["governmentbond3yyield", "government_bond_3y_yield", "ktb3yyield", "국고채3년금리"]),
             corporateAA3YYield: double(row, aliases: ["corporateaa3yyield", "corporate_aa_3y_yield", "aa_minus_3y_yield", "회사채aa_3년금리"]),
             corporateBBB3YYield: double(row, aliases: ["corporatebbb3yyield", "corporate_bbb_3y_yield", "bbb_minus_3y_yield", "회사채bbb_3년금리"]),
-            isIntraday: boolean(row, aliases: ["isintraday", "is_intraday", "intraday", "장중잠정치"]) ?? false,
+            isIntraday: (boolean(row, aliases: ["isintraday", "is_intraday", "intraday", "장중잠정치"]) ?? false)
+                || [.provisionalIntraday, .intradayProvisional].contains(fearGreedStatus(row)),
             governmentBond3YYieldUnit: interestRateUnit(
                 row,
                 aliases: ["governmentbond3yyieldunit", "government_bond_3y_yield_unit", "국고채3년금리단위"]
@@ -291,7 +315,8 @@ struct DataImporter {
                 aliases: ["corporatebbb3yyieldunit", "corporate_bbb_3y_yield_unit", "회사채bbb_3년금리단위"]
             ),
             dataSource: string(row, aliases: ["datasource", "data_source", "source", "출처"]) ?? "산출 원자료 가져오기",
-            dataCutoffAt: date(row, aliases: ["datacutoffat", "data_cutoff_at", "자료기준시각"])
+            dataCutoffAt: date(row, aliases: ["feargreeddatacutoffat", "datacutoffat", "data_cutoff_at", "자료기준시각"]),
+            isProvisionalClose: [.provisionalClose, .provisionalMissingData, .carriedForward].contains(fearGreedStatus(row))
         )
     }
 
@@ -335,6 +360,30 @@ struct DataImporter {
             return .provisionalMissingData
         }
         return .final
+    }
+
+    private func validateInputs(_ rows: [[String: Any]]) throws {
+        let counts = ["postcount", "samplecount", "게시물수", "표본수", "newhighcount", "52weekhighcount", "신고가종목수",
+                      "newlowcount", "52weeklowcount", "신저가종목수", "eligiblekospicount", "validkospicount", "유효코스피종목수",
+                      "advances", "advancecount", "상승종목수", "declines", "declinecount", "하락종목수"]
+        let numeric = counts + ["humanscore", "humanrawscore", "feargreedscore", "confidence", "kospiclose", "kospi200close",
+                               "putoptionvalue", "calloptionvalue", "vkospi", "ktbtotalreturnindex",
+                               "governmentbond3yyield", "corporateaa3yyield", "corporatebbb3yyield"]
+        let units = ["percent", "percentage_point", "percentagepoint", "%", "%p", "퍼센트포인트",
+                     "basis_point", "basispoint", "bp", "bps", "베이스포인트"]
+        for row in rows {
+            for key in row.keys where numeric.contains(key.replacingOccurrences(of: "_", with: "")) {
+                guard let raw = value(row, aliases: [key]), !(raw is NSNull), !["", "-"].contains(String(describing: raw)) else { continue }
+                guard let number = double(row, aliases: [key]), number.isFinite else { throw DataImportError.invalidValue(key) }
+                if counts.contains(key.replacingOccurrences(of: "_", with: "")), (number < 0 || Int(exactly: number) == nil) { throw DataImportError.invalidValue(key) }
+            }
+            for key in row.keys where ["governmentbond3yyieldunit", "corporateaa3yyieldunit", "corporatebbb3yyieldunit",
+                        "국고채3년금리단위", "회사채aa3년금리단위", "회사채bbb3년금리단위"].contains(key.replacingOccurrences(of: "_", with: "")) {
+                if let raw = string(row, aliases: [key]), !raw.isEmpty, !units.contains(raw.lowercased()) {
+                    throw DataImportError.invalidValue(key)
+                }
+            }
+        }
     }
 
     private func interestRateUnit(_ row: [String: Any], aliases: [String]) -> InterestRateUnit {
@@ -390,15 +439,16 @@ struct DataImporter {
 
     private func double(_ row: [String: Any], aliases: [String]) -> Double? {
         guard let value = value(row, aliases: aliases) else { return nil }
-        if let number = value as? NSNumber { return number.doubleValue }
+        if let number = value as? NSNumber { return number.doubleValue.isFinite ? number.doubleValue : nil }
         if let text = value as? String {
-            return Double(text.replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "%", with: ""))
+            let parsed = Double(text.replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "%", with: ""))
+            return parsed.flatMap { $0.isFinite ? $0 : nil }
         }
         return nil
     }
 
     private func integer(_ row: [String: Any], aliases: [String]) -> Int? {
-        double(row, aliases: aliases).map { Int($0) }
+        double(row, aliases: aliases).flatMap { Int(exactly: $0) }
     }
 
     private func boolean(_ row: [String: Any], aliases: [String]) -> Bool? {
@@ -424,6 +474,11 @@ struct DataImporter {
         guard let raw = value(row, aliases: aliases) else { return nil }
         if let number = raw as? NSNumber {
             let value = number.doubleValue
+            // SQLite·JSON의 정수 날짜(20260804)를 1970년 기준 초로 읽으면 1970년 8월이 된다.
+            if value == value.rounded(), (19_000_101...21_001_231).contains(value),
+               let parsed = DateParser.parseWithPrecision(String(Int(value))) {
+                return parsed
+            }
             return (Date(timeIntervalSince1970: value > 10_000_000_000 ? value / 1_000 : value), true)
         }
         guard let text = raw as? String else { return nil }
@@ -451,24 +506,36 @@ enum DateParser {
         ("yyyy-MM-dd", false),
         ("yyyy/MM/dd HH:mm:ss", true),
         ("yyyy/MM/dd", false),
+        // 한국어 Excel·증권사 내보내기에서 흔한 형식.
+        ("yyyy.MM.dd HH:mm:ss", true),
+        ("yyyy.MM.dd", false),
+        ("yyyyMMdd", false),
     ]
+
+    /// 형식마다 DateFormatter를 한 번만 만든다. 행마다 새로 만들면 수천 행
+    /// 가져오기에서 형식 수만큼 생성 비용이 곱해졌다.
+    private static let formatters: [(formatter: DateFormatter, hasTimeOfDay: Bool)] = formats.map { entry in
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
+        formatter.dateFormat = entry.format
+        formatter.isLenient = false
+        return (formatter, entry.hasTimeOfDay)
+    }
 
     static func parse(_ string: String) -> Date? {
         parseWithPrecision(string)?.date
     }
 
-    static func parseWithPrecision(_ string: String) -> (date: Date, hasTimeOfDay: Bool)? {
+    static func parseWithPrecision(_ raw: String) -> (date: Date, hasTimeOfDay: Bool)? {
+        let string = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         isoWithFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = isoWithFraction.date(from: string) ?? iso.date(from: string) {
             return (date, true)
         }
-        for entry in formats {
-            let formatter = DateFormatter()
-            formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
-            formatter.dateFormat = entry.format
-            if let date = formatter.date(from: string) { return (date, entry.hasTimeOfDay) }
+        for entry in formatters {
+            if let date = entry.formatter.date(from: string) { return (date, entry.hasTimeOfDay) }
         }
         return nil
     }

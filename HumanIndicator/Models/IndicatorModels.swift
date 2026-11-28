@@ -204,7 +204,7 @@ enum FearGreedCalculationStatus: String, Codable {
         case .final: "확정치"
         case .intradayProvisional, .provisionalIntraday: "장중 잠정치"
         case .provisionalClose, .provisionalMissingData: "장 종료 후 잠정치"
-        case .carriedForward: "전 거래일 확정 지수 유지"
+        case .carriedForward: "전 거래일 지수 유지"
         }
     }
 }
@@ -521,7 +521,9 @@ final class MarketSnapshot: Identifiable {
     var components: [ComponentMetric] { Self.decode(componentMetricsData) }
 
     private static func encode<T: Encodable>(_ value: T) -> Data {
-        (try? JSONEncoder().encode(value)) ?? Data()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return (try? encoder.encode(value)) ?? Data()
     }
 
     private static func decode<T: Decodable>(_ data: Data) -> T where T: ExpressibleByArrayLiteral {

@@ -7,7 +7,7 @@ from collectors.base import CollectorRecord
 from services.trading_calendar import SEOUL
 
 
-def weekday_dates_ending(target: date, count: int = 1384) -> list[date]:
+def weekday_dates_ending(target: date, count: int = 1432) -> list[date]:
     values: list[date] = []
     current = target
     while len(values) < count:
@@ -17,7 +17,7 @@ def weekday_dates_ending(target: date, count: int = 1384) -> list[date]:
     return list(reversed(values))
 
 
-def synthetic_history(target: date = date(2026, 8, 4), count: int = 1384) -> list[CollectorRecord]:
+def synthetic_history(target: date = date(2026, 8, 4), count: int = 1432) -> list[CollectorRecord]:
     """Deterministic test-only history; it is never accepted as collected data."""
 
     retrieved = datetime(2026, 8, 4, 18, 10, tzinfo=SEOUL)

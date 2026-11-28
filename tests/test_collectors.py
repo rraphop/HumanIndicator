@@ -460,7 +460,7 @@ class HTTPTransportHeaderTests(unittest.TestCase):
             captured.update(request.headers)
             return FakeResponse()
 
-        with unittest.mock.patch("urllib.request.urlopen", fake_urlopen):
+        with unittest.mock.patch("urllib.request.OpenerDirector.open", lambda self, request, timeout=None: fake_urlopen(request, timeout)):
             HTTPTransport().request("https://example.test/", method="POST", **kwargs)
         # urllib normalises header names to Capitalised-Form.
         return {key.lower(): value for key, value in captured.items()}

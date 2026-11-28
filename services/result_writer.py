@@ -135,6 +135,7 @@ class ResultWriter:
                 score=Decimal(str(item["score"])),
                 source_date=date.fromisoformat(item["source_date"]) if item.get("source_date") else day,
                 is_fallback=bool(item.get("is_fallback", False)),
+                note=item.get("note"),
             )
             for item in payload
             if {"code", "raw_value", "percentile", "score"} <= set(item)
@@ -184,6 +185,8 @@ class ResultWriter:
                     continue
                 raw_value = str(row.get(field) or "").strip().replace(",", "")
                 value = Decimal(raw_value) if raw_value else None
+                if value is not None and (not value.is_finite() or (field in COUNT_FIELDS and (value < 0 or value != value.to_integral_value()))):
+                    raise ValueError(f"{day} {field}: 유한한 숫자/음수가 아닌 정수가 필요합니다.")
                 if value is None:
                     missing_by_field[field] = missing_by_field.get(field, 0) + 1
                 unit = (
@@ -203,7 +206,7 @@ class ResultWriter:
                     retrieved_at,
                     status="provisional_intraday" if is_intraday else "final" if value is not None else "missing",
                     unit=unit,
-                    metadata={"imported_from_wide_csv": path.name},
+                    metadata={"imported_from_wide_csv": path.name, "series_id": str(row.get("ktb_total_return_index_series_id") or "")},
                 ))
         changed = self.upsert_raw(records)
         return {
