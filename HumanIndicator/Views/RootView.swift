@@ -4,6 +4,7 @@ enum AppSection: String, CaseIterable, Identifiable {
     case dashboard = "종합 대시보드"
     case human = "인간지표"
     case fearGreed = "KOSPI 공포·탐욕"
+    case overseas = "실시간해외추정가"
     case data = "데이터 관리"
     case releaseNotes = "업데이트 내역"
 
@@ -13,6 +14,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .dashboard: "gauge.with.dots.needle.67percent"
         case .human: "person.3.sequence.fill"
         case .fearGreed: "chart.line.uptrend.xyaxis"
+        case .overseas: "globe.asia.australia.fill"
         case .data: "externaldrive.fill.badge.plus"
         case .releaseNotes: "sparkles.rectangle.stack"
         }
@@ -47,6 +49,7 @@ struct RootView: View {
                 case .dashboard: DashboardView(snapshots: store.snapshots)
                 case .human: HumanDetailView(snapshots: store.snapshots)
                 case .fearGreed: FearGreedView(snapshots: store.snapshots)
+                case .overseas: OverseasEstimateView()
                 case .data: DataManagementView(snapshots: store.snapshots)
                 case .releaseNotes: ReleaseNotesView()
                 }

@@ -28,6 +28,8 @@ enum AutomationURL {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let viewModel = AppViewModel()
     let store = SnapshotStore()
+    /// 해외 참고가는 화면을 오가도 마지막 값을 유지하도록 여기서 하나만 둔다.
+    let overseas = OverseasReferenceModel()
 
     func application(_ application: NSApplication, open urls: [URL]) {
         guard urls.contains(where: AutomationURL.isCalculateRequest) else { return }
@@ -55,6 +57,7 @@ struct HumanIndicatorApp: App {
             RootView()
                 .environmentObject(appDelegate.viewModel)
                 .environmentObject(appDelegate.store)
+                .environmentObject(appDelegate.overseas)
                 .frame(minWidth: 1_080, minHeight: 720)
                 .task {
                     let defaults = UserDefaults.standard

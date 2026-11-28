@@ -37,6 +37,16 @@ struct ReleaseNote: Identifiable {
 enum ReleaseHistory {
     static let notes: [ReleaseNote] = [
         ReleaseNote(
+            version: "1.8.0", date: "2026-11-28", kind: .minor,
+            summary: "국내 장이 닫힌 시간에도 해외 거래 가격으로 원화 추정가를 보는 메뉴를 추가했습니다",
+            details: [
+                "좌측 '실시간해외추정가' 메뉴에서 코스피(추정)·코스피 200·삼성전자·SK하이닉스·현대차를 바로 보여 줍니다.",
+                "삼성전기·한미반도체·LG전자·NAVER·KODEX 200과 해외 상장 한국 관련 상품은 검색해서 추가할 수 있고, 추가한 종목은 다음에 열어도 유지됩니다.",
+                "Binance·Bybit·OKX·Hyperliquid의 영구선물 가격 중 이상값을 빼고 거래대금으로 가중 평균한 뒤 원/달러 시장 환율로 환산합니다. 카드를 누르면 거래소별 가격과 반영 여부가 나옵니다.",
+                "국내 종가는 KRX 공식 종가를 우선 비교합니다. 공식 시세가 아니며 공포·탐욕과 인간지표 계산에는 쓰지 않습니다.",
+            ]
+        ),
+        ReleaseNote(
             version: "1.7.2", date: "2026-11-28", kind: .patch,
             summary: "계산 결과 안내와 데이터 관리 화면의 오동작을 바로잡았습니다",
             details: [

@@ -1647,6 +1647,243 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertEqual(epochRecord.timestamp.timeIntervalSince1970, 1_785_808_800)
     }
 
+    // MARK: - 실시간 해외 추정가 (공식 시세 아님, 지표 계산과 무관)
+
+    private let hyperliquidFixture = """
+    [{"universe":[{"name":"xyz:SMSN"},{"name":"xyz:KR200"},{"name":"xyz:EWY"},{"name":"xyz:URANIUM","isDelisted":true}]},
+     [{"markPx":"134.07","prevDayPx":"133.9","dayNtlVlm":"15949457.2"},
+      {"markPx":"760.61","prevDayPx":"758.1","dayNtlVlm":"343059.0"},
+      {"markPx":"135.19","prevDayPx":"134.0","dayNtlVlm":"11567193.0"},
+      {"markPx":"85.0","prevDayPx":"85.0","dayNtlVlm":"0.0"}]]
+    """
+
+    private func quote(_ venue: OverseasVenue, _ symbol: String, _ mark: Double, volume: Double, previous: Double? = nil) -> VenueQuote {
+        VenueQuote(venue: venue, symbol: symbol, markPrice: mark, volumeUSD: volume, previousDayPrice: previous)
+    }
+
+    func testOverseasHyperliquidParserSkipsDelistedMarkets() throws {
+        let quotes = try OverseasReferenceParser.hyperliquid(Data(hyperliquidFixture.utf8))
+        XCTAssertEqual(quotes["xyz:SMSN"]?.markPrice, 134.07)
+        XCTAssertEqual(quotes["xyz:SMSN"]?.volumeUSD, 15_949_457.2)
+        XCTAssertNil(quotes["xyz:URANIUM"])
+        XCTAssertThrowsError(try OverseasReferenceParser.hyperliquid(Data("{}".utf8)))
+    }
+
+    func testOverseasBinanceParsersFindKoreanEquitiesAndVolumes() throws {
+        let info = """
+        {"symbols":[
+          {"symbol":"SAMSUNGUSDT","status":"TRADING","underlyingType":"KR_EQUITY","baseAsset":"SAMSUNG","quoteAsset":"USDT"},
+          {"symbol":"KIAUSDT","status":"TRADING","underlyingType":"KR_EQUITY","baseAsset":"KIA","quoteAsset":"USDT"},
+          {"symbol":"OLDKRUSDT","status":"SETTLING","underlyingType":"KR_EQUITY","baseAsset":"OLDKR","quoteAsset":"USDT"},
+          {"symbol":"BTCUSDT","status":"TRADING","underlyingType":"COIN","baseAsset":"BTC","quoteAsset":"USDT"}]}
+        """
+        let parsed = try OverseasReferenceParser.binanceExchangeInfo(Data(info.utf8))
+        XCTAssertEqual(parsed.koreanBases, ["SAMSUNG", "KIA"])
+        XCTAssertFalse(parsed.trading.contains("OLDKRUSDT"))
+
+        let marks = """
+        [{"symbol":"SAMSUNGUSDT","markPrice":"134.09"},{"symbol":"OLDKRUSDT","markPrice":"10"}]
+        """
+        let tickers = """
+        [{"symbol":"SAMSUNGUSDT","quoteVolume":"67737104.25","lastPrice":"134.1","priceChange":"0.5"}]
+        """
+        let quotes = try OverseasReferenceParser.binance(premiumIndex: Data(marks.utf8), ticker: Data(tickers.utf8), tradingSymbols: parsed.trading)
+        XCTAssertEqual(quotes["SAMSUNGUSDT"]?.markPrice, 134.09)
+        XCTAssertEqual(quotes["SAMSUNGUSDT"]?.volumeUSD, 67_737_104.25)
+        XCTAssertEqual(try XCTUnwrap(quotes["SAMSUNGUSDT"]?.previousDayPrice), 133.6, accuracy: 0.0001)
+        XCTAssertNil(quotes["OLDKRUSDT"], "거래 중이 아닌 심볼은 쓰지 않습니다")
+    }
+
+    func testOverseasBybitAndOKXParsersConvertVolumesToUSD() throws {
+        let bybit = """
+        {"retCode":0,"result":{"list":[{"symbol":"HANMIUSDT","markPrice":"119.89","turnover24h":"252863.88","prevPrice24h":"118.0"}]}}
+        """
+        XCTAssertEqual(OverseasReferenceParser.bybit(Data(bybit.utf8))?.volumeUSD, 252_863.88)
+        XCTAssertNil(OverseasReferenceParser.bybit(Data("{\"retCode\":10001,\"result\":{}}".utf8)))
+
+        let tickers = """
+        {"data":[{"instId":"HANMI-USDT-SWAP","last":"119.78","volCcy24h":"111.54","open24h":"118"}]}
+        """
+        let marks = """
+        {"data":[{"instId":"HANMI-USDT-SWAP","markPx":"119.8"}]}
+        """
+        let okx = try OverseasReferenceParser.okx(tickers: Data(tickers.utf8), marks: Data(marks.utf8))
+        // OKX 무기한 계약의 volCcy24h는 주식 수량이다.
+        XCTAssertEqual(try XCTUnwrap(okx["HANMI-USDT-SWAP"]?.volumeUSD), 111.54 * 119.78, accuracy: 0.001)
+    }
+
+    func testOverseasFXAndDailyCloseParsing() throws {
+        let market = """
+        {"chart":{"result":[{"meta":{"currency":"KRW","regularMarketPrice":1333.9}}],"error":null}}
+        """
+        XCTAssertEqual(OverseasReferenceParser.marketUSDKRW(from: Data(market.utf8)), 1_333.9)
+        XCTAssertNil(OverseasReferenceParser.marketUSDKRW(from: Data("{\"chart\":{\"result\":[]}}".utf8)))
+        let bank = """
+        {"exchangeInfo":{"closePrice":"1,336.50"}}
+        """
+        XCTAssertEqual(OverseasReferenceParser.usdKrw(from: Data(bank.utf8))?.rate, 1_336.5)
+        let daily = """
+        [{"localTradedAt":"2026-11-27","closePrice":"179,500"},{"localTradedAt":"2026-11-26","closePrice":"171,500"}]
+        """
+        XCTAssertEqual(OverseasReferenceParser.latestDailyClose(from: Data(daily.utf8), isOfficialKRX: false),
+                       DomesticClose(value: 179_500, date: "2026-11-27", isOfficialKRX: false))
+    }
+
+    func testOverseasCompositeDropsOutliersAndWeightsByVolume() throws {
+        let quotes = [
+            quote(.binance, "SKHYNIXUSDT", 833.0, volume: 900),
+            quote(.bybit, "SKHYNIXUSDT", 834.0, volume: 100),
+            // Bankless가 보도한 이상 체결처럼 한 곳만 크게 벗어난 가격.
+            quote(.hyperliquid, "xyz:SKHX", 666.0, volume: 50_000),
+        ]
+        let (mark, contributions) = try XCTUnwrap(OverseasReferenceBuilder.composite(quotes))
+        XCTAssertEqual(mark, (833.0 * 900 + 834.0 * 100) / 1_000, accuracy: 0.0001)
+        XCTAssertEqual(contributions.first { $0.quote.venue == .hyperliquid }?.isIncluded, false)
+        // 거래대금이 모두 0이면 중앙값.
+        let quiet = [quote(.okx, "A", 10, volume: 0), quote(.bybit, "A", 12, volume: 0), quote(.binance, "A", 11, volume: 0)]
+        XCTAssertEqual(OverseasReferenceBuilder.composite(quiet)?.mark, 11)
+        XCTAssertNil(OverseasReferenceBuilder.composite([]))
+    }
+
+    func testOverseasBaselinePrefersOfficialKRXCloseForTheSameSession() {
+        let official = DomesticClose(value: 179_100, date: "2026-11-27", isOfficialKRX: true)
+        let naverSameDay = DomesticClose(value: 179_500, date: "2026-11-27", isOfficialKRX: false)
+        let naverNewer = DomesticClose(value: 181_000, date: "2026-11-30", isOfficialKRX: false)
+        XCTAssertEqual(OverseasReferenceBuilder.baseline(official: official, naver: naverSameDay), official)
+        // KRX Open API가 아직 싣지 않은 새 세션은 네이버 통합가로 비교하고 그렇다고 밝힌다.
+        XCTAssertEqual(OverseasReferenceBuilder.baseline(official: official, naver: naverNewer), naverNewer)
+        XCTAssertEqual(OverseasReferenceBuilder.label(for: naverNewer, isIndex: false), "11/30 국내 통합가(네이버)")
+        XCTAssertEqual(OverseasReferenceBuilder.label(for: official, isIndex: false), "11/27 KRX 종가")
+    }
+
+    func testOverseasCatalogAddsNewBinanceKoreanStocksWithoutDuplicates() {
+        let catalog = OverseasCatalog.catalog(addingBinanceKoreanBases: ["SAMSUNG", "KIA"])
+        XCTAssertEqual(catalog.filter { $0.symbols[.binance] == ["SAMSUNGUSDT"] }.count, 1)
+        let kia = catalog.first { $0.id == "binance:KIA" }
+        XCTAssertEqual(kia?.kind, .unmappedKorean)
+        XCTAssertEqual(kia?.symbols[.okx], ["KIA-USDT-SWAP"])
+        XCTAssertTrue(catalog.first { $0.id == "kr:009150" }?.matches("semco") == true)
+        XCTAssertTrue(catalog.first { $0.id == "kr:042700" }?.matches("042700") == true)
+    }
+
+    func testOverseasSnapshotBuildsKRWEstimatesAndKOSPIComposite() throws {
+        var inputs = OverseasReferenceInputs()
+        inputs.quotes = [
+            .hyperliquid: try OverseasReferenceParser.hyperliquid(Data(hyperliquidFixture.utf8)),
+            .binance: ["SAMSUNGUSDT": quote(.binance, "SAMSUNGUSDT", 134.09, volume: 67_000_000),
+                       "HANMIUSDT": quote(.binance, "HANMIUSDT", 119.8, volume: 180_000),
+                       "KIAUSDT": quote(.binance, "KIAUSDT", 80, volume: 10)],
+        ]
+        inputs.fx = FXRate(rate: 1_333.9, label: "fixture")
+        inputs.official = KRXOfficialCloses(
+            stocks: ["005930": DomesticClose(value: 179_100, date: "2026-11-27", isOfficialKRX: true)],
+            kospi200: DomesticClose(value: 758.51, date: "2026-11-27", isOfficialKRX: true),
+            kospi: DomesticClose(value: 4_915.68, date: "2026-11-27", isOfficialKRX: true)
+        )
+        let catalog = OverseasCatalog.catalog(addingBinanceKoreanBases: ["KIA"])
+        let snapshot = OverseasReferenceBuilder.snapshot(inputs: inputs, catalog: catalog)
+
+        let samsung = try XCTUnwrap(snapshot.estimate("kr:005930"))
+        let mark = (134.07 * 15_949_457.2 + 134.09 * 67_000_000) / (15_949_457.2 + 67_000_000)
+        XCTAssertEqual(samsung.compositeMark, mark, accuracy: 0.000001)
+        XCTAssertEqual(try XCTUnwrap(samsung.referenceValue), mark * 1_333.9, accuracy: 0.001)
+        XCTAssertEqual(samsung.baselineLabel, "11/27 KRX 종가")
+        XCTAssertEqual(samsung.includedVenueCount, 2)
+        XCTAssertFalse(samsung.isThin)
+
+        let hanmi = try XCTUnwrap(snapshot.estimate("kr:042700"))
+        XCTAssertNil(hanmi.changePercent, "국내 종가가 없으면 비교하지 않습니다")
+        XCTAssertTrue(hanmi.isThin)
+
+        let index = try XCTUnwrap(snapshot.estimate("idx:KR200"))
+        XCTAssertEqual(index.referenceValue, 760.61, "지수 포인트에는 환율을 곱하지 않습니다")
+        let kospi = try XCTUnwrap(snapshot.kospi)
+        XCTAssertEqual(kospi.value, 4_915.68 * 760.61 / 758.51, accuracy: 0.0001)
+
+        XCTAssertEqual(snapshot.estimate("us:EWY")?.baseline, 134.0)
+        XCTAssertEqual(snapshot.estimate("binance:KIA")?.baselineLabel, "종목코드 미확인 · 국내 종가 비교 없음")
+        XCTAssertTrue(snapshot.inactive.contains { $0.id == "kr:066570" })
+    }
+
+    func testOverseasKOSPICompositeNeedsTheSameSessionClose() throws {
+        var inputs = OverseasReferenceInputs()
+        inputs.quotes = [.hyperliquid: try OverseasReferenceParser.hyperliquid(Data(hyperliquidFixture.utf8))]
+        inputs.official = KRXOfficialCloses(
+            kospi200: DomesticClose(value: 758.51, date: "2026-11-27", isOfficialKRX: true),
+            kospi: DomesticClose(value: 4_700, date: "2026-11-26", isOfficialKRX: true)
+        )
+        let snapshot = OverseasReferenceBuilder.snapshot(inputs: inputs, catalog: OverseasCatalog.base)
+        XCTAssertNil(snapshot.kospi, "다른 날짜의 코스피 종가에 변동률을 곱하지 않습니다")
+    }
+
+    func testOverseasOfficialClosesReadFromGzipKRXCache() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("review-krx-cache-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        func write(_ object: [String: Any], dataset: String, day: String) throws {
+            let directory = root.appendingPathComponent(dataset)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let json = try JSONSerialization.data(withJSONObject: object)
+            let deflated = try (json as NSData).compressed(using: .zlib) as Data
+            var gzip = Data([0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 0xff])
+            gzip.append(contentsOf: Array("cache.json".utf8) + [0])
+            gzip.append(deflated)
+            gzip.append(contentsOf: [UInt8](repeating: 0, count: 8))
+            try gzip.write(to: directory.appendingPathComponent("\(day).json.gz"))
+        }
+        try write(["rows": [["ISU_CD": "005930", "TDD_CLSPRC": "170000"]]], dataset: "sto__stk_bydd_trd", day: "20261126")
+        try write(["rows": [["ISU_CD": "005930", "TDD_CLSPRC": "179100"], ["ISU_CD": "999999", "TDD_CLSPRC": "1"]]],
+                  dataset: "sto__stk_bydd_trd", day: "20261127")
+        try write(["rows": [["IDX_NM": "코스피 200", "CLSPRC_IDX": "758.51"], ["IDX_NM": "코스피", "CLSPRC_IDX": "4915.68"]]],
+                  dataset: "idx__kospi_dd_trd", day: "20261127")
+
+        let closes = KRXOfficialCloses.read(cacheDirectory: root, codes: ["005930"])
+        XCTAssertEqual(closes.stocks["005930"], DomesticClose(value: 179_100, date: "2026-11-27", isOfficialKRX: true))
+        XCTAssertNil(closes.stocks["999999"])
+        XCTAssertEqual(closes.kospi200?.value, 758.51)
+        XCTAssertEqual(closes.kospi?.value, 4_915.68)
+        XCTAssertNil(KRXOfficialCloses.gunzip(Data("not gzip".utf8)))
+    }
+
+    @MainActor
+    func testOverseasModelSearchPinAndFailureKeepLastValue() async throws {
+        let suite = "review-overseas-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var inputs = OverseasReferenceInputs()
+        inputs.quotes = [.binance: ["SAMSUNGEMUSDT": quote(.binance, "SAMSUNGEMUSDT", 617.5, volume: 236_000),
+                                    "SAMSUNGUSDT": quote(.binance, "SAMSUNGUSDT", 134.0, volume: 1),
+                                    "EWYUSDT": quote(.binance, "EWYUSDT", 135.2, volume: 65_000_000, previous: 134.0)]]
+        inputs.fx = FXRate(rate: 1_333.9, label: "fixture")
+        final class Switch: @unchecked Sendable { var fail = false }
+        let toggle = Switch()
+        let fixedInputs = inputs
+        let model = OverseasReferenceModel(defaults: defaults, collect: { _ in
+            if toggle.fail { throw OverseasReferenceError.allVenuesFailed }
+            return (fixedInputs, OverseasCatalog.base)
+        })
+
+        await model.refresh()
+        XCTAssertEqual(model.representative.map(\.id), ["kr:005930"])
+        XCTAssertEqual(model.searchResults("").map(\.id), ["kr:009150", "us:EWY"], "국내 종목이 해외 상장 상품보다 먼저입니다")
+        XCTAssertEqual(model.searchResults("전기").map(\.id), ["kr:009150"])
+
+        model.pin("kr:009150")
+        model.pin("kr:009150")
+        XCTAssertEqual(model.pinned.map(\.id), ["kr:009150"])
+        XCTAssertEqual(defaults.stringArray(forKey: OverseasReferenceModel.pinnedKey), ["kr:009150"])
+        XCTAssertEqual(OverseasReferenceModel(defaults: defaults, collect: { _ in (fixedInputs, []) }).pinnedIDs, ["kr:009150"])
+
+        let before = model.snapshot
+        toggle.fail = true
+        await model.refresh()
+        XCTAssertEqual(model.snapshot, before, "갱신 실패가 마지막 값을 지우면 안 됩니다")
+        XCTAssertNotNil(model.errorMessage)
+
+        model.unpin("kr:009150")
+        XCTAssertTrue(model.pinned.isEmpty)
+    }
+
     private func legacyWebRecord(date: Date, fearGreed: Double) -> ImportedRecord {
         ImportedRecord(
             timestamp: date, humanRawScore: nil, humanScore: 31, confidence: nil,
