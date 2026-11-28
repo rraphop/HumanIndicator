@@ -37,6 +37,15 @@ struct ReleaseNote: Identifiable {
 enum ReleaseHistory {
     static let notes: [ReleaseNote] = [
         ReleaseNote(
+            version: "1.9.0", date: "2026-11-28", kind: .minor,
+            summary: "실시간해외추정가를 원화와 달러로 바꿔 볼 수 있습니다",
+            details: [
+                "화면 오른쪽 위의 원화 ₩ · 달러 $ 버튼으로 금액 표시 통화를 바꿉니다. 고른 통화는 다음에 열어도 유지됩니다.",
+                "코스피·코스피 200은 지수 포인트 그대로이고, 추정가와 비교 기준을 같은 환율로 바꾸므로 등락률도 그대로입니다.",
+                "달러로 볼 때 국내 종가는 현재 환율로 나눈 값과 원래 원화 종가를 함께 보여 줍니다.",
+            ]
+        ),
+        ReleaseNote(
             version: "1.8.0", date: "2026-11-28", kind: .minor,
             summary: "국내 장이 닫힌 시간에도 해외 거래 가격으로 원화 추정가를 보는 메뉴를 추가했습니다",
             details: [

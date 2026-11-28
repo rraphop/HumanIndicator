@@ -586,15 +586,27 @@ struct OverseasReferenceCollector: Sendable {
         self.krxCacheDirectory = krxCacheDirectory
     }
 
-    /// 이 앱의 지수 계산기 캐시. 개발용 빌드처럼 자기 캐시가 없으면 설치된 앱의
-    /// 캐시를 읽기 전용으로 쓴다. 공식 종가는 어느 쪽이든 같다.
+    /// 이 앱의 지수 계산기 캐시와 설치된 앱의 캐시 중 더 최근 거래일까지 받아 둔 쪽.
+    /// 개발용 빌드는 자기 캐시가 오래됐거나 없으므로 설치된 앱 것을 읽기 전용으로
+    /// 쓴다. 공식 종가는 어느 쪽이든 같다.
     static func defaultKRXCacheDirectory(fileManager: FileManager = .default) -> URL? {
         let own = (try? FGIAutomationService.locations())?.dataDirectory
             .appendingPathComponent("krx-open-api-cache", isDirectory: true)
-        if let own, fileManager.fileExists(atPath: own.path) { return own }
         let installed = fileManager.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/HumanIndicator/KOSPIFGI/krx-open-api-cache", isDirectory: true)
-        return fileManager.fileExists(atPath: installed.path) ? installed : own
+        return newestKRXCache(among: [own, installed].compactMap { $0 }, fileManager: fileManager) ?? own
+    }
+
+    /// 종목 일별 응답의 가장 최근 파일 이름(`YYYYMMDD`)으로 비교한다.
+    static func newestKRXCache(among directories: [URL], fileManager: FileManager = .default) -> URL? {
+        directories
+            .compactMap { directory -> (URL, String)? in
+                let stocks = directory.appendingPathComponent("sto__stk_bydd_trd").path
+                guard let latest = (try? fileManager.contentsOfDirectory(atPath: stocks))?
+                    .filter({ $0.hasSuffix(".json.gz") }).max() else { return nil }
+                return (directory, latest)
+            }
+            .max { $0.1 < $1.1 }?.0
     }
 
     /// 시세는 매번, 종목 목록·국내 종가·환율 대체값은 정해진 간격으로만 다시 받는다.

@@ -6,6 +6,11 @@ struct OverseasEstimateView: View {
     @EnvironmentObject private var model: OverseasReferenceModel
     @State private var query = ""
     @State private var selectedID: String?
+    @AppStorage(OverseasDisplayCurrency.storageKey) private var currencyRaw = OverseasDisplayCurrency.krw.rawValue
+
+    private var currency: OverseasDisplayCurrency {
+        OverseasDisplayCurrency(rawValue: currencyRaw) ?? .krw
+    }
 
     private var selectedEstimate: OverseasEstimate? {
         selectedID.flatMap { model.snapshot?.estimate($0) }
@@ -48,6 +53,17 @@ struct OverseasEstimateView: View {
             VStack(alignment: .trailing, spacing: 6) {
                 HStack(spacing: 8) {
                     if model.isLoading { ProgressView().controlSize(.small) }
+                    // 금액 표시만 바꾼다. 지수(코스피·코스피 200)는 포인트 그대로이고,
+                    // 값과 기준을 같은 환율로 바꾸므로 등락률도 그대로다.
+                    Picker("표시 통화", selection: $currencyRaw) {
+                        ForEach(OverseasDisplayCurrency.allCases) { option in
+                            Text(option.title).tag(option.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 150)
+                    .help("금액을 원화 또는 달러로 표시합니다")
                     Button("새로고침", systemImage: "arrow.clockwise") {
                         Task { await model.refresh() }
                     }
@@ -77,7 +93,8 @@ struct OverseasEstimateView: View {
                     }
                 }
                 ForEach(model.representative) { estimate in
-                    OverseasEstimateTile(estimate: estimate, isSelected: selectedID == estimate.id) {
+                    OverseasEstimateTile(estimate: estimate, currency: currency, fx: snapshot.fx,
+                                         isSelected: selectedID == estimate.id) {
                         selectedID = estimate.id
                     }
                 }
@@ -89,7 +106,8 @@ struct OverseasEstimateView: View {
         SectionCard("선택한 종목", subtitle: "검색에서 추가한 종목 · 다음에 열어도 유지됩니다") {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 12)], spacing: 12) {
                 ForEach(model.pinned) { estimate in
-                    OverseasEstimateTile(estimate: estimate, isSelected: selectedID == estimate.id,
+                    OverseasEstimateTile(estimate: estimate, currency: currency, fx: model.snapshot?.fx,
+                                         isSelected: selectedID == estimate.id,
                                          onRemove: {
                                              model.unpin(estimate.id)
                                              if selectedID == estimate.id { selectedID = nil }
@@ -152,7 +170,8 @@ struct OverseasEstimateView: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
-                Text(OverseasFormat.value(estimate)).font(.callout.weight(.semibold).monospacedDigit())
+                Text(OverseasFormat.value(estimate, in: currency, fx: model.snapshot?.fx))
+                    .font(.callout.weight(.semibold).monospacedDigit())
                 if let change = estimate.changePercent {
                     Text(OverseasFormat.change(change))
                         .font(.caption.weight(.semibold).monospacedDigit())
@@ -198,7 +217,7 @@ struct OverseasEstimateView: View {
                 }
             }
             Divider()
-            Text("합성 가격 \(OverseasFormat.mark(estimate.compositeMark, kind: estimate.underlying.kind)) → \(OverseasFormat.value(estimate)) · \(OverseasFormat.baseline(estimate))")
+            Text("합성 가격 \(OverseasFormat.mark(estimate.compositeMark, kind: estimate.underlying.kind)) → \(OverseasFormat.value(estimate, in: currency, fx: fx)) · \(OverseasFormat.baseline(estimate, in: currency, fx: fx))")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -210,6 +229,9 @@ struct OverseasEstimateView: View {
                     .font(.caption2).foregroundStyle(.orange)
             }
             Text("출처: Binance·Bybit·OKX·Hyperliquid 공개 시세(마크 가격) · Yahoo Finance 시장 환율(실패 시 하나은행 고시) · KRX Open API 캐시 종가(없으면 네이버 통합가). 새 국내 종목은 Binance의 국내 종목 분류로 자동 발견합니다.")
+            if currency == .usd {
+                Text("달러 표시에서 국내 종가는 현재 환율로 나눈 값이며, 괄호 안이 원래 원화 종가입니다.")
+            }
             Text("국내 장중에는 실제 체결가가 우선입니다. 해외 시장은 국내보다 유동성이 작아 몇 건의 체결로도 크게 움직일 수 있으며, 공포·탐욕과 인간지표 계산에는 쓰지 않습니다.")
         }
         .font(.caption2).foregroundStyle(.secondary)
@@ -230,6 +252,8 @@ private struct ThinBadge: View {
 
 private struct OverseasEstimateTile: View {
     let estimate: OverseasEstimate
+    let currency: OverseasDisplayCurrency
+    let fx: FXRate?
     let isSelected: Bool
     var onRemove: (() -> Void)?
     let onSelect: () -> Void
@@ -249,7 +273,7 @@ private struct OverseasEstimateTile: View {
                 }
             }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(OverseasFormat.value(estimate))
+                Text(OverseasFormat.value(estimate, in: currency, fx: fx))
                     .font(.system(size: 24, weight: .bold, design: .rounded))
                     .monospacedDigit()
                 if let change = estimate.changePercent {
@@ -258,7 +282,7 @@ private struct OverseasEstimateTile: View {
                         .foregroundStyle(OverseasFormat.color(change))
                 }
             }
-            Text(OverseasFormat.baseline(estimate)).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+            Text(OverseasFormat.baseline(estimate, in: currency, fx: fx)).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
             Text(OverseasFormat.venues(estimate)).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
         }
         .tileStyle(isSelected: isSelected, action: onSelect)
@@ -311,26 +335,63 @@ private extension View {
 
 // MARK: - 표시 형식
 
+/// 금액 표시 통화. 지수 포인트에는 적용하지 않는다.
+enum OverseasDisplayCurrency: String, CaseIterable, Identifiable {
+    case krw
+    case usd
+
+    static let storageKey = "overseasDisplayCurrency"
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .krw: "원화 ₩"
+        case .usd: "달러 $"
+        }
+    }
+}
+
 enum OverseasFormat {
-    static func value(_ estimate: OverseasEstimate) -> String {
-        guard let value = estimate.referenceValue else {
-            return "$\(estimate.compositeMark.formatted(.number.precision(.fractionLength(2))))"
+    /// 추정가. 금액은 고른 통화로, 코스피 200은 지수 포인트로. 원화를 골랐어도
+    /// 환율이 없으면 달러로 보여 준다.
+    static func value(_ estimate: OverseasEstimate, in currency: OverseasDisplayCurrency, fx: FXRate?) -> String {
+        switch estimate.underlying.kind {
+        case .kospi200:
+            return points(estimate.compositeMark)
+        case .korean, .unmappedKorean, .foreignListed:
+            if currency == .krw, let fx { return won(estimate.compositeMark * fx.rate) }
+            return dollars(estimate.compositeMark)
         }
-        return amount(value, kind: estimate.underlying.kind)
     }
 
-    static func baseline(_ estimate: OverseasEstimate) -> String {
+    /// 비교 기준. 국내 종가는 원화, 해외 상장 상품의 24시간 전 가격은 달러가
+    /// 원래 단위이므로, 다른 통화를 고르면 현재 환율로 바꾼다.
+    static func baseline(_ estimate: OverseasEstimate, in currency: OverseasDisplayCurrency, fx: FXRate?) -> String {
         guard let baseline = estimate.baseline else { return estimate.baselineLabel }
-        return "\(estimate.baselineLabel) \(amount(baseline, kind: estimate.underlying.kind))"
+        let label = estimate.baselineLabel
+        switch estimate.underlying.kind {
+        case .kospi200:
+            return "\(label) \(points(baseline))"
+        case .korean, .unmappedKorean:
+            if currency == .usd, let fx { return "\(label) \(dollars(baseline / fx.rate)) (\(won(baseline)))" }
+            return "\(label) \(won(baseline))"
+        case .foreignListed:
+            if currency == .krw, let fx { return "\(label) \(won(baseline * fx.rate))" }
+            return "\(label) \(dollars(baseline))"
+        }
     }
 
-    /// 종목은 원화, 지수는 포인트, 해외 상장 상품은 달러.
-    static func amount(_ value: Double, kind: OverseasUnderlyingKind) -> String {
-        switch kind {
-        case .korean, .unmappedKorean: "₩\(value.formatted(.number.precision(.fractionLength(0))))"
-        case .kospi200: value.formatted(.number.precision(.fractionLength(2)))
-        case .foreignListed: "$\(value.formatted(.number.precision(.fractionLength(2...4))))"
-        }
+    static func won(_ value: Double) -> String {
+        "₩\(value.formatted(.number.precision(.fractionLength(0))))"
+    }
+
+    /// 100달러 이상은 센트까지, 그 아래 소액 상품은 소수 넷째 자리까지.
+    static func dollars(_ value: Double) -> String {
+        "$\(value.formatted(.number.precision(.fractionLength(value >= 100 ? 2...2 : 2...4))))"
+    }
+
+    static func points(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(2)))
     }
 
     /// 거래소 원래 가격. 코스피 200은 지수 포인트, 나머지는 달러.

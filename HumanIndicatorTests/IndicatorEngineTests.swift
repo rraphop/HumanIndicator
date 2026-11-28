@@ -1844,6 +1844,50 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertNil(KRXOfficialCloses.gunzip(Data("not gzip".utf8)))
     }
 
+    func testOverseasPicksTheKRXCacheWithTheNewestSession() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("review-cache-pick-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stale = root.appendingPathComponent("debug"), fresh = root.appendingPathComponent("installed")
+        for (directory, day) in [(stale, "20260807"), (fresh, "20261127")] {
+            let stocks = directory.appendingPathComponent("sto__stk_bydd_trd")
+            try FileManager.default.createDirectory(at: stocks, withIntermediateDirectories: true)
+            try Data().write(to: stocks.appendingPathComponent("\(day).json.gz"))
+        }
+        let empty = root.appendingPathComponent("missing")
+        XCTAssertEqual(OverseasReferenceCollector.newestKRXCache(among: [stale, fresh, empty]), fresh)
+        XCTAssertNil(OverseasReferenceCollector.newestKRXCache(among: [empty]))
+    }
+
+    func testOverseasCurrencyToggleConvertsMoneyButNotIndexPoints() throws {
+        func estimate(_ id: String, mark: Double, baseline: Double?, label: String) throws -> OverseasEstimate {
+            let underlying = try XCTUnwrap(OverseasCatalog.base.first { $0.id == id })
+            return OverseasEstimate(
+                underlying: underlying, contributions: [], compositeMark: mark,
+                referenceValue: nil, baseline: baseline, baselineLabel: label, totalVolumeUSD: 0
+            )
+        }
+        let fx = FXRate(rate: 1_333.9, label: "fixture")
+        let samsung = try estimate("kr:005930", mark: 134.07, baseline: 179_100, label: "11/27 KRX 종가")
+        XCTAssertEqual(OverseasFormat.value(samsung, in: .krw, fx: fx), OverseasFormat.won(134.07 * 1_333.9))
+        XCTAssertEqual(OverseasFormat.value(samsung, in: .usd, fx: fx), OverseasFormat.dollars(134.07))
+        XCTAssertEqual(OverseasFormat.baseline(samsung, in: .krw, fx: fx), "11/27 KRX 종가 \(OverseasFormat.won(179_100))")
+        XCTAssertEqual(OverseasFormat.baseline(samsung, in: .usd, fx: fx),
+                       "11/27 KRX 종가 \(OverseasFormat.dollars(179_100 / 1_333.9)) (\(OverseasFormat.won(179_100)))")
+        // 환율이 없으면 원화를 골라도 달러로 보여 준다.
+        XCTAssertEqual(OverseasFormat.value(samsung, in: .krw, fx: nil), OverseasFormat.dollars(134.07))
+
+        let ewy = try estimate("us:EWY", mark: 135.2, baseline: 134.9, label: "24시간 전 대비")
+        XCTAssertEqual(OverseasFormat.value(ewy, in: .krw, fx: fx), OverseasFormat.won(135.2 * 1_333.9))
+        XCTAssertEqual(OverseasFormat.baseline(ewy, in: .usd, fx: fx), "24시간 전 대비 \(OverseasFormat.dollars(134.9))")
+
+        let index = try estimate("idx:KR200", mark: 760.3, baseline: 758.51, label: "11/27 지수 종가")
+        XCTAssertEqual(OverseasFormat.value(index, in: .krw, fx: fx), OverseasFormat.value(index, in: .usd, fx: fx))
+        XCTAssertEqual(OverseasFormat.baseline(index, in: .usd, fx: fx), "11/27 지수 종가 \(OverseasFormat.points(758.51))")
+
+        XCTAssertFalse(OverseasFormat.dollars(832.71451729).contains("7145"), "100달러 이상은 센트까지만")
+        XCTAssertTrue(OverseasFormat.dollars(5.9752).hasSuffix("9752"))
+    }
+
     @MainActor
     func testOverseasModelSearchPinAndFailureKeepLastValue() async throws {
         let suite = "review-overseas-\(UUID().uuidString)"
