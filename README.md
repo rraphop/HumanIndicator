@@ -222,3 +222,7 @@ tests/           파서·보호 규칙·결정성·그래프 회귀 테스트
 산식 정합성 수정과 수치 규약은 [v2.1 산식 준수 보고서](docs/kospi_fgi_v2_1_conformance.md)를 참고하세요.
 
 Python 수집기의 원자료 CSV에는 `ktb_total_return_index_series_id`로 실제 국고채 총수익지수 시리즈 식별자를 넣어야 합니다. 검증기는 서로 다른 채권 시리즈가 섞이지 않는지 확인합니다. `kospi200_close`는 VKOSPI 결측 시 실현변동성 대체를 위한 선택 열입니다.
+
+## 라이선스
+
+[MIT License](LICENSE)로 배포합니다. KRX·네이버·해외 거래소 등에서 받아 오는 시세와 자료는 이 라이선스와 별개로 각 출처의 이용약관을 따릅니다.
