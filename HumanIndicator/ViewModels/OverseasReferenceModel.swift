@@ -16,22 +16,31 @@ final class OverseasReferenceModel: ObservableObject {
     /// 사용자가 검색해서 고른 종목. 대표 종목 아래에 차례대로 보여 준다.
     @Published private(set) var pinnedIDs: [String]
 
+    /// 이전 입력과 사용자가 고른 국내 종목코드를 받아 새 입력과 종목 목록을 돌려준다.
+    typealias Collect = @Sendable (OverseasReferenceInputs?, Set<String>) async throws -> (OverseasReferenceInputs, [OverseasUnderlying])
+
     private var inputs: OverseasReferenceInputs?
-    private let collect: @Sendable (OverseasReferenceInputs?) async throws -> (OverseasReferenceInputs, [OverseasUnderlying])
+    private let collect: Collect
     private let defaults: UserDefaults
 
-    init(
-        defaults: UserDefaults = .standard,
-        collect: (@Sendable (OverseasReferenceInputs?) async throws -> (OverseasReferenceInputs, [OverseasUnderlying]))? = nil
-    ) {
+    /// 검색어가 있을 때와 없을 때 보여 주는 최대 행 수. 코스피 전 종목이 검색 대상이라 자른다.
+    static let searchLimit = 60
+    static let browseLimit = 20
+
+    init(defaults: UserDefaults = .standard, collect: Collect? = nil) {
         self.defaults = defaults
         self.pinnedIDs = defaults.stringArray(forKey: Self.pinnedKey) ?? []
         if let collect {
             self.collect = collect
         } else {
             let collector = OverseasReferenceCollector()
-            self.collect = { previous in try await collector.collect(reusing: previous) }
+            self.collect = { previous, watched in try await collector.collect(reusing: previous, watching: watched) }
         }
+    }
+
+    /// 고른 종목 중 국내 종목코드. 다음 갱신에서 국내 통합가와 NXT 체결을 함께 받는다.
+    var watchedCodes: Set<String> {
+        Set(pinnedIDs.compactMap { $0.hasPrefix("kr:") ? String($0.dropFirst(3)) : nil })
     }
 
     var representative: [OverseasEstimate] {
@@ -42,16 +51,23 @@ final class OverseasReferenceModel: ObservableObject {
         pinnedIDs.compactMap { snapshot?.estimate($0) }
     }
 
-    /// 검색 대상: 대표 종목을 뺀, 지금 해외에서 거래되는 모든 상품.
+    /// 검색 대상: 대표 종목을 뺀 모든 상품. 검색어가 없으면 값이 있는 것만,
+    /// 검색어가 있으면 아직 값이 없는 코스피 종목까지 보여 준다.
     func searchResults(_ query: String) -> [OverseasEstimate] {
-        (snapshot?.estimates ?? [])
-            .filter { $0.underlying.group != .representative && $0.underlying.matches(query) }
-            .sorted { lhs, rhs in
-                if lhs.underlying.group != rhs.underlying.group {
-                    return lhs.underlying.group == .korean
-                }
-                return lhs.totalVolumeUSD > rhs.totalVolumeUSD
-            }
+        let hasQuery = !query.trimmingCharacters(in: .whitespaces).isEmpty
+        return (snapshot?.estimates ?? [])
+            .filter { $0.underlying.group != .representative && (hasQuery || !$0.isPlaceholder) && $0.underlying.matches(query) }
+            .sorted(by: Self.searchOrder)
+    }
+
+    /// 국내 종목 → 해외 상장 상품, 값이 있는 것 → 빈 항목, 시가총액 순위, 거래대금 순.
+    static func searchOrder(_ lhs: OverseasEstimate, _ rhs: OverseasEstimate) -> Bool {
+        if lhs.underlying.group != rhs.underlying.group { return lhs.underlying.group == .korean }
+        if lhs.isPlaceholder != rhs.isPlaceholder { return !lhs.isPlaceholder }
+        let left = lhs.underlying.marketCapRank ?? Int.max, right = rhs.underlying.marketCapRank ?? Int.max
+        if left != right { return left < right }
+        if lhs.totalVolumeUSD != rhs.totalVolumeUSD { return lhs.totalVolumeUSD > rhs.totalVolumeUSD }
+        return lhs.underlying.name < rhs.underlying.name
     }
 
     func isPinned(_ id: String) -> Bool { pinnedIDs.contains(id) }
@@ -72,7 +88,7 @@ final class OverseasReferenceModel: ObservableObject {
         isLoading = true
         defer { isLoading = false }
         do {
-            let (newInputs, newCatalog) = try await collect(inputs)
+            let (newInputs, newCatalog) = try await collect(inputs, watchedCodes)
             inputs = newInputs
             if newCatalog != catalog { catalog = newCatalog }
             snapshot = OverseasReferenceBuilder.snapshot(inputs: newInputs, catalog: newCatalog)

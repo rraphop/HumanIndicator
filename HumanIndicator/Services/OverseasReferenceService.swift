@@ -53,6 +53,8 @@ struct OverseasUnderlying: Identifiable, Equatable, Sendable {
     let group: OverseasGroup
     /// 검색에 쓰는 영문 이름·티커.
     let keywords: [String]
+    /// 코스피 시가총액 순위. 검색 결과 정렬에 쓴다.
+    var marketCapRank: Int? = nil
 
     func matches(_ query: String) -> Bool {
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
@@ -141,6 +143,12 @@ enum OverseasReferencePolicy {
     static let closeRefreshSeconds: TimeInterval = 300
     /// Binance 국내 종목 목록(1MB 넘는 응답)은 이 간격으로만 다시 받는다.
     static let discoveryRefreshSeconds: TimeInterval = 1_800
+    /// ADR 최근 체결은 종목마다 따로 요청하므로 이 간격으로만 다시 받는다.
+    static let adrRefreshSeconds: TimeInterval = 120
+    /// ADR 평소 차이를 구하는 일봉은 하루에 한 번 바뀌므로 드물게 받는다.
+    static let adrDailyRefreshSeconds: TimeInterval = 1_800
+    /// 네이버 실시간 시세 한 번에 묻는 종목 수.
+    static let naverBatchSize = 100
 }
 
 // MARK: - 수집 원자료
@@ -182,6 +190,18 @@ struct OverseasReferenceInputs: Equatable, Sendable {
     var naverKospi200: DomesticClose?
     var naverKospi: DomesticClose?
     var closesFetchedAt: Date?
+    /// 네이버 실시간 응답의 종목명과 NXT 체결.
+    var naverNames: [String: String] = [:]
+    var nxtTrades: [String: NXTTrade] = [:]
+    var adrTrades: [String: ADRTrade] = [:]
+    var adrPremiums: [String: Double] = [:]
+    var adrFetchedAt: Date?
+    var adrDailyFetchedAt: Date?
+    /// KRX 일별 이력에서 만든 것. 캐시의 최신 파일이 바뀔 때만 다시 만든다.
+    var listings: [KRXListing] = []
+    var marketModel: MarketLinkedModel?
+    var adrKRXCloses: [String: [String: Double]] = [:]
+    var historyFile: String?
 }
 
 enum OverseasReferenceError: LocalizedError {
@@ -426,7 +446,7 @@ struct VenueContribution: Identifiable, Equatable, Sendable {
 }
 
 struct OverseasEstimate: Identifiable, Equatable, Sendable {
-    let underlying: OverseasUnderlying
+    var underlying: OverseasUnderlying
     let contributions: [VenueContribution]
     /// 반영된 거래소들의 거래대금 가중 마크 가격(USD 또는 지수 포인트).
     let compositeMark: Double
@@ -436,15 +456,38 @@ struct OverseasEstimate: Identifiable, Equatable, Sendable {
     let baseline: Double?
     let baselineLabel: String
     let totalVolumeUSD: Double
+    /// 영구선물이 아닌 근거가 대표값이면 그 값. nil이면 영구선물 합성가가 대표값이다.
+    var primary: BasisValue? = nil
+    /// 대표값 말고 함께 보여 줄 근거별 값.
+    var alternatives: [BasisValue] = []
     var id: String { underlying.id }
 
+    /// 대표값의 근거. 아직 근거가 없는 검색용 항목이면 nil.
+    var basis: EstimateBasis? {
+        if let primary { return primary.basis }
+        // 영구선물 합성가는 항상 0보다 크다. 검색용 빈 항목은 0으로 만든다.
+        return compositeMark > 0 ? .perp : nil
+    }
+
+    /// 검색에서 고를 수만 있고 아직 값이 없는 종목.
+    var isPlaceholder: Bool { basis == nil }
+
     var changePercent: Double? {
+        if let primary { return primary.changePercent }
         guard let referenceValue, let baseline, baseline > 0 else { return nil }
         return (referenceValue / baseline - 1) * 100
     }
 
-    var isThin: Bool { totalVolumeUSD < OverseasReferencePolicy.thinVolumeUSD }
+    /// 영구선물이 대표값일 때만 거래대금으로 판단한다.
+    var isThin: Bool {
+        basis == .perp && totalVolumeUSD < OverseasReferencePolicy.thinVolumeUSD
+    }
     var includedVenueCount: Int { contributions.filter(\.isIncluded).count }
+
+    /// 대표값과 나머지 근거를 우선순위 순서로.
+    var allBasisValues: [BasisValue] {
+        (primary.map { [$0] } ?? []) + alternatives
+    }
 }
 
 /// 코스피 종합지수 추정: 코스피 200 해외 변동률을 같은 날의 코스피 종가에 적용한다.
@@ -463,6 +506,9 @@ struct OverseasReferenceSnapshot: Equatable, Sendable {
     let failedVenues: [OverseasVenue]
     /// 목록에는 있지만 지금 거래되는 곳이 없는 상품.
     let inactive: [OverseasUnderlying]
+    /// 시장 연동 추정 계수를 만든 마지막 거래일과 대상 종목 수.
+    var modelAsOf: String? = nil
+    var modelStockCount: Int = 0
 
     func estimate(_ id: String) -> OverseasEstimate? { estimates.first { $0.id == id } }
 }
@@ -556,11 +602,139 @@ enum OverseasReferenceBuilder {
         return OverseasReferenceSnapshot(
             fetchedAt: fetchedAt,
             fx: inputs.fx,
-            estimates: estimates,
+            estimates: domesticEstimates(perp: estimates, inputs: inputs, now: fetchedAt),
             kospi: kospiEstimate(estimates.first { $0.underlying.kind == .kospi200 }, inputs: inputs),
             failedVenues: inputs.venueErrors,
-            inactive: inactive
+            inactive: inactive,
+            modelAsOf: inputs.marketModel?.asOf,
+            modelStockCount: inputs.marketModel?.coefficients.count ?? 0
         )
+    }
+
+    /// 국내 종목마다 영구선물·ADR·NXT·지수 계산·시장 연동 추정 중 쓸 수 있는 값을 모으고,
+    /// 우선순위가 가장 높은 것을 대표값으로 고른다. 근거가 없는 코스피 종목은 검색에서
+    /// 고를 수 있도록 빈 항목으로 남긴다.
+    static func domesticEstimates(perp estimates: [OverseasEstimate], inputs: OverseasReferenceInputs, now: Date) -> [OverseasEstimate] {
+        let kospi200 = estimates.first { $0.underlying.kind == .kospi200 }
+        let kospi200Change = kospi200?.changePercent
+        let kospi200Date = baseline(official: inputs.official.kospi200, naver: inputs.naverKospi200)?.date
+        func close(_ code: String) -> DomesticClose? {
+            baseline(official: inputs.official.stocks[code], naver: inputs.naverStocks[code])
+        }
+
+        var perpIndex: [String: Int] = [:]
+        for (index, estimate) in estimates.enumerated() {
+            if case .korean(let code) = estimate.underlying.kind { perpIndex[code] = index }
+        }
+
+        // 시장 연동 추정의 두 요인. 반도체 두 종목과 코스피 200이 같은 거래일 종가에
+        // 견준 변동률일 때만 만든다.
+        var semiconductorChanges: [String: Double] = [:]
+        for code in MarketLinkedModel.semiconductorCodes {
+            guard let index = perpIndex[code], let change = estimates[index].changePercent,
+                  close(code)?.date == kospi200Date else { continue }
+            semiconductorChanges[code] = change
+        }
+        let factors = kospi200Change.flatMap {
+            inputs.marketModel?.factors(semiconductorChanges: semiconductorChanges, kospi200Change: $0)
+        }
+
+        let listingByCode = Dictionary(inputs.listings.map { ($0.code, $0) }, uniquingKeysWith: { first, _ in first })
+        var codes = Set(perpIndex.keys)
+        codes.formUnion(KoreanADRCatalog.listings.map(\.krxCode))
+        codes.formUnion(IndexLinkedETFCatalog.kospi200.map(\.code))
+        codes.formUnion(inputs.marketModel?.coefficients.keys.map { $0 } ?? [])
+        codes.formUnion(inputs.naverStocks.keys)
+
+        var result = estimates
+        var added: [OverseasEstimate] = []
+        for code in codes {
+            let baselineClose = close(code)
+            var candidates: [(value: BasisValue, rank: Int)] = []
+            if let nxt = DomesticBasisBuilder.nxt(inputs.nxtTrades[code], baseline: baselineClose, now: now) {
+                candidates.append((nxt.value, DomesticBasisBuilder.priority(.nxt, nxtInSession: nxt.inSession)))
+            }
+            if let listing = KoreanADRCatalog.listing(forKRXCode: code),
+               let adr = DomesticBasisBuilder.adr(listing, trade: inputs.adrTrades[listing.symbol],
+                                                  premium: inputs.adrPremiums[listing.symbol],
+                                                  fx: inputs.fx, baseline: baselineClose) {
+                candidates.append((adr, DomesticBasisBuilder.priority(.adr, nxtInSession: false)))
+            }
+            if let etf = IndexLinkedETFCatalog.etf(forCode: code),
+               let index = DomesticBasisBuilder.index(etf, kospi200Change: kospi200Change,
+                                                      kospi200Date: kospi200Date, baseline: baselineClose) {
+                candidates.append((index, DomesticBasisBuilder.priority(.index, nxtInSession: false)))
+            }
+            if let model = DomesticBasisBuilder.model(code, model: inputs.marketModel, factors: factors,
+                                                      kospi200Date: kospi200Date, baseline: baselineClose) {
+                candidates.append((model, DomesticBasisBuilder.priority(.model, nxtInSession: false)))
+            }
+            candidates.sort { $0.rank < $1.rank }
+            let rank = listingByCode[code]?.rank
+
+            if let index = perpIndex[code] {
+                var estimate = estimates[index]
+                estimate.underlying.marketCapRank = rank
+                let perpRank = DomesticBasisBuilder.priority(.perp, nxtInSession: false)
+                if let best = candidates.first, best.rank < perpRank {
+                    // 세션 중인 NXT 체결이 영구선물보다 앞선다. 영구선물 값은 아래에 남긴다.
+                    estimate.primary = best.value
+                    var others = candidates.dropFirst().map(\.value)
+                    if let value = estimate.referenceValue {
+                        others.insert(BasisValue(basis: .perp, value: value, changePercent: perpChange(estimate),
+                                                 note: OverseasFormat.venues(estimate)), at: 0)
+                    }
+                    estimate.alternatives = others
+                } else {
+                    estimate.alternatives = candidates.map(\.value)
+                }
+                result[index] = estimate
+                continue
+            }
+
+            let etf = IndexLinkedETFCatalog.etf(forCode: code)
+            let adr = KoreanADRCatalog.listing(forKRXCode: code)
+            let name = etf?.name ?? adr?.name ?? listingByCode[code]?.name ?? inputs.naverNames[code] ?? code
+            let underlying = OverseasUnderlying(
+                id: "kr:\(code)", name: name, detail: etf == nil ? code : "\(code) · ETF",
+                kind: .korean(krxCode: code), symbols: [:], group: .korean,
+                keywords: adr.map { [$0.symbol, "\($0.symbol) ADR"] } ?? [],
+                marketCapRank: rank
+            )
+            added.append(OverseasEstimate(
+                underlying: underlying, contributions: [], compositeMark: 0, referenceValue: nil,
+                baseline: baselineClose?.value,
+                baselineLabel: baselineClose.map { label(for: $0, isIndex: false) } ?? "국내 종가 없음",
+                totalVolumeUSD: 0,
+                primary: candidates.first?.value,
+                alternatives: candidates.dropFirst().map(\.value)
+            ))
+        }
+
+        // 아직 근거를 받지 않은 나머지 코스피 종목. 추가하면 다음 갱신에서 국내 종가와
+        // NXT 체결가를 불러온다.
+        for listing in inputs.listings where !codes.contains(listing.code) {
+            added.append(OverseasEstimate(
+                underlying: OverseasUnderlying(
+                    id: "kr:\(listing.code)", name: listing.name, detail: listing.code,
+                    kind: .korean(krxCode: listing.code), symbols: [:], group: .korean, keywords: [],
+                    marketCapRank: listing.rank
+                ),
+                contributions: [], compositeMark: 0, referenceValue: nil, baseline: nil,
+                baselineLabel: "추가하면 국내 종가와 NXT 체결가를 불러옵니다", totalVolumeUSD: 0
+            ))
+        }
+        added.sort { lhs, rhs in
+            if lhs.isPlaceholder != rhs.isPlaceholder { return !lhs.isPlaceholder }
+            return (lhs.underlying.marketCapRank ?? Int.max, lhs.underlying.name) < (rhs.underlying.marketCapRank ?? Int.max, rhs.underlying.name)
+        }
+        return result + added
+    }
+
+    /// 대표값을 바꾸기 전의 영구선물 변동률.
+    private static func perpChange(_ estimate: OverseasEstimate) -> Double? {
+        guard let value = estimate.referenceValue, let baseline = estimate.baseline, baseline > 0 else { return nil }
+        return (value / baseline - 1) * 100
     }
 
     /// 코스피 200 해외 변동률을 같은 날짜의 코스피 종가에 적용한다. 날짜가
@@ -610,7 +784,8 @@ struct OverseasReferenceCollector: Sendable {
     }
 
     /// 시세는 매번, 종목 목록·국내 종가·환율 대체값은 정해진 간격으로만 다시 받는다.
-    func collect(reusing previous: OverseasReferenceInputs?, now: Date = .now) async throws -> (OverseasReferenceInputs, [OverseasUnderlying]) {
+    /// `watched`는 사용자가 고른 종목코드로, 국내 통합가와 NXT 체결을 함께 받는다.
+    func collect(reusing previous: OverseasReferenceInputs?, watching watched: Set<String> = [], now: Date = .now) async throws -> (OverseasReferenceInputs, [OverseasUnderlying]) {
         var inputs = previous ?? OverseasReferenceInputs()
         inputs.venueErrors = []
 
@@ -649,18 +824,63 @@ struct OverseasReferenceCollector: Sendable {
             inputs.fx = FXRate(rate: bank.rate, label: "하나은행 고시 매매기준율(시장 환율 조회 실패)")
         }
 
-        if inputs.closesFetchedAt.map({ now.timeIntervalSince($0) >= OverseasReferencePolicy.closeRefreshSeconds }) ?? true {
-            let codes = catalog.compactMap { underlying -> String? in
-                if case .korean(let code) = underlying.kind { return code }
-                return nil
+        // KRX 일별 이력: 검색용 코스피 종목 목록, 시장 연동 추정 계수, ADR 평소 차이에
+        // 쓰는 과거 종가. 캐시의 최신 파일이 바뀔 때만 다시 읽는다(수백 개 파일).
+        if let directory = krxCacheDirectory,
+           let newest = KRXHistory.newestFileName(cacheDirectory: directory), newest != inputs.historyFile {
+            let days = await Task.detached(priority: .utility) {
+                KRXHistory.read(cacheDirectory: directory, limit: MarketLinkedModel.trainingDays)
+            }.value
+            if let latest = days.last {
+                inputs.listings = KRXHistory.listings(from: latest)
+                inputs.marketModel = MarketLinkedModel.fit(history: days)
+                inputs.adrKRXCloses = KRXHistory.closes(
+                    for: Set(KoreanADRCatalog.listings.map(\.krxCode)), in: Array(days.suffix(45))
+                )
+                inputs.adrDailyFetchedAt = nil
             }
-            async let stocks = naverStockCloses(codes)
+            inputs.historyFile = newest
+        }
+
+        var codes = Set(catalog.compactMap { underlying -> String? in
+            if case .korean(let code) = underlying.kind { return code }
+            return nil
+        })
+        codes.formUnion(KoreanADRCatalog.listings.map(\.krxCode))
+        codes.formUnion(IndexLinkedETFCatalog.kospi200.map(\.code))
+        codes.formUnion(MarketLinkedModel.semiconductorCodes)
+        codes.formUnion(inputs.marketModel?.coefficients.keys.map { $0 } ?? [])
+        codes.formUnion(watched)
+
+        // 국내 통합가와 NXT 체결은 매번 받는다. 100종목씩 한 번에 묻는다.
+        let realtime = await naverRealtime(Array(codes).sorted())
+        if !realtime.isEmpty {
+            inputs.naverStocks = realtime.mapValues(\.close)
+            inputs.naverNames = realtime.mapValues(\.name)
+            inputs.nxtTrades = realtime.compactMapValues(\.nxt)
+        }
+
+        if inputs.adrDailyFetchedAt.map({ now.timeIntervalSince($0) >= OverseasReferencePolicy.adrDailyRefreshSeconds }) ?? true {
+            let premiums = await adrPremiums(krxCloses: inputs.adrKRXCloses)
+            if !premiums.isEmpty {
+                inputs.adrPremiums = premiums
+                inputs.adrDailyFetchedAt = now
+            }
+        }
+        if inputs.adrFetchedAt.map({ now.timeIntervalSince($0) >= OverseasReferencePolicy.adrRefreshSeconds }) ?? true {
+            let trades = await adrTrades()
+            if !trades.isEmpty {
+                inputs.adrTrades = trades
+                inputs.adrFetchedAt = now
+            }
+        }
+
+        if inputs.closesFetchedAt.map({ now.timeIntervalSince($0) >= OverseasReferencePolicy.closeRefreshSeconds }) ?? true {
             async let kospi200 = get("https://m.stock.naver.com/api/index/KPI200/price?pageSize=1&page=1")
             async let kospi = get("https://m.stock.naver.com/api/index/KOSPI/price?pageSize=1&page=1")
-            inputs.naverStocks = await stocks
             inputs.naverKospi200 = await kospi200.flatMap { OverseasReferenceParser.latestDailyClose(from: $0, isOfficialKRX: true) }
             inputs.naverKospi = await kospi.flatMap { OverseasReferenceParser.latestDailyClose(from: $0, isOfficialKRX: true) }
-            inputs.official = krxCacheDirectory.map { KRXOfficialCloses.read(cacheDirectory: $0, codes: Set(codes)) } ?? KRXOfficialCloses()
+            inputs.official = krxCacheDirectory.map { KRXOfficialCloses.read(cacheDirectory: $0, codes: codes) } ?? KRXOfficialCloses()
             inputs.closesFetchedAt = now
         }
         return (inputs, catalog)
@@ -724,16 +944,58 @@ struct OverseasReferenceCollector: Sendable {
         return try? OverseasReferenceParser.okx(tickers: await tickers ?? Data(), marks: markData)
     }
 
-    private func naverStockCloses(_ codes: [String]) async -> [String: DomesticClose] {
-        await withTaskGroup(of: (String, DomesticClose?).self) { group in
-            for code in Set(codes) {
+    /// 네이버 실시간 시세. 한 요청에 여러 종목을 묻고, 종목명·통합가·NXT 체결을 함께 받는다.
+    private func naverRealtime(_ codes: [String]) async -> [String: NaverRealtimeQuote] {
+        let size = OverseasReferencePolicy.naverBatchSize
+        let batches = stride(from: 0, to: codes.count, by: size).map { Array(codes[$0..<min($0 + size, codes.count)]) }
+        return await withTaskGroup(of: [String: NaverRealtimeQuote].self) { group in
+            for batch in batches {
                 group.addTask {
-                    let data = await get("https://m.stock.naver.com/api/stock/\(code)/price?pageSize=1&page=1")
-                    return (code, data.flatMap { OverseasReferenceParser.latestDailyClose(from: $0, isOfficialKRX: false) })
+                    let joined = batch.joined(separator: ",")
+                    guard let data = await get("https://polling.finance.naver.com/api/realtime/domestic/stock/\(joined)") else { return [:] }
+                    return OverseasReferenceParser.naverRealtime(data)
                 }
             }
-            var result: [String: DomesticClose] = [:]
-            for await (code, close) in group { if let close { result[code] = close } }
+            var merged: [String: NaverRealtimeQuote] = [:]
+            for await result in group { merged.merge(result) { first, _ in first } }
+            return merged
+        }
+    }
+
+    /// ADR 최근 체결(프리·애프터마켓 포함). Yahoo의 여러 종목 응답은 깨져 있어 종목마다 묻는다.
+    private func adrTrades() async -> [String: ADRTrade] {
+        await withTaskGroup(of: (String, ADRTrade?).self) { group in
+            for listing in KoreanADRCatalog.listings {
+                group.addTask {
+                    let data = await get("https://query1.finance.yahoo.com/v8/finance/chart/\(listing.symbol)?range=1d&interval=5m&includePrePost=true")
+                    return (listing.symbol, data.flatMap(OverseasReferenceParser.yahooLastTrade))
+                }
+            }
+            var result: [String: ADRTrade] = [:]
+            for await (symbol, trade) in group { if let trade { result[symbol] = trade } }
+            return result
+        }
+    }
+
+    /// ADR별 평소 차이. 최근 한 달 ADR 일봉·환율 일봉·KRX 종가로 구한다.
+    private func adrPremiums(krxCloses: [String: [String: Double]]) async -> [String: Double] {
+        guard !krxCloses.isEmpty,
+              let fxData = await get("https://query1.finance.yahoo.com/v8/finance/chart/KRW=X?range=1mo&interval=1d") else { return [:] }
+        let fx = OverseasReferenceParser.yahooDailyCloses(fxData)
+        return await withTaskGroup(of: (String, Double?).self) { group in
+            for listing in KoreanADRCatalog.listings {
+                group.addTask {
+                    guard let data = await get("https://query1.finance.yahoo.com/v8/finance/chart/\(listing.symbol)?range=1mo&interval=1d") else {
+                        return (listing.symbol, nil)
+                    }
+                    return (listing.symbol, DomesticBasisBuilder.adrPremium(
+                        adrCloses: OverseasReferenceParser.yahooDailyCloses(data), fxCloses: fx,
+                        krxCloses: krxCloses[listing.krxCode] ?? [:], sharesPerADR: listing.sharesPerADR
+                    ))
+                }
+            }
+            var result: [String: Double] = [:]
+            for await (symbol, premium) in group { if let premium { result[symbol] = premium } }
             return result
         }
     }

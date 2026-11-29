@@ -1902,7 +1902,7 @@ final class IndicatorEngineTests: XCTestCase {
         final class Switch: @unchecked Sendable { var fail = false }
         let toggle = Switch()
         let fixedInputs = inputs
-        let model = OverseasReferenceModel(defaults: defaults, collect: { _ in
+        let model = OverseasReferenceModel(defaults: defaults, collect: { _, _ in
             if toggle.fail { throw OverseasReferenceError.allVenuesFailed }
             return (fixedInputs, OverseasCatalog.base)
         })
@@ -1916,7 +1916,7 @@ final class IndicatorEngineTests: XCTestCase {
         model.pin("kr:009150")
         XCTAssertEqual(model.pinned.map(\.id), ["kr:009150"])
         XCTAssertEqual(defaults.stringArray(forKey: OverseasReferenceModel.pinnedKey), ["kr:009150"])
-        XCTAssertEqual(OverseasReferenceModel(defaults: defaults, collect: { _ in (fixedInputs, []) }).pinnedIDs, ["kr:009150"])
+        XCTAssertEqual(OverseasReferenceModel(defaults: defaults, collect: { _, _ in (fixedInputs, []) }).pinnedIDs, ["kr:009150"])
 
         let before = model.snapshot
         toggle.fail = true
@@ -1926,6 +1926,225 @@ final class IndicatorEngineTests: XCTestCase {
 
         model.unpin("kr:009150")
         XCTAssertTrue(model.pinned.isEmpty)
+    }
+
+    // MARK: - 1.10.0 근거 확장 (ADR · NXT · 지수 계산 · 시장 연동 추정)
+
+    func testOverseasNaverRealtimeReadsIntegratedCloseAndNXTTrade() throws {
+        let json = """
+        {"datas":[{"itemCode":"105560","stockName":"KB금융","closePrice":"145,500","localTradedAt":"2026-11-27T20:00:00+09:00",
+          "overMarketPriceInfo":{"tradingSessionType":"AFTER_MARKET","overMarketStatus":"OPEN","overPrice":"145,400","localTradedAt":"2026-11-27T19:58:00+09:00"}},
+         {"itemCode":"095570","stockName":"AJ네트웍스","closePrice":"3,960","localTradedAt":"2026-11-27T20:00:00+09:00"},
+         {"itemCode":"000000","stockName":"깨진 행","closePrice":"0","localTradedAt":"2026-11-27T20:00:00+09:00"}]}
+        """
+        let parsed = OverseasReferenceParser.naverRealtime(Data(json.utf8))
+        XCTAssertEqual(parsed["105560"]?.close, DomesticClose(value: 145_500, date: "2026-11-27", isOfficialKRX: false))
+        let nxt = try XCTUnwrap(parsed["105560"]?.nxt)
+        XCTAssertEqual(nxt.price, 145_400)
+        XCTAssertTrue(nxt.isSessionOpen)
+        XCTAssertFalse(nxt.isPreMarket)
+        XCTAssertEqual(nxt.tradedAt, OverseasReferenceParser.isoDateTime("2026-11-27T10:58:00Z"))
+        XCTAssertNil(parsed["095570"]?.nxt, "NXT에서 거래되지 않는 종목은 시간외 체결이 없습니다")
+        XCTAssertEqual(parsed["095570"]?.name, "AJ네트웍스")
+        XCTAssertNil(parsed["000000"])
+        XCTAssertTrue(OverseasReferenceParser.naverRealtime(Data("{}".utf8)).isEmpty)
+    }
+
+    func testOverseasYahooParsersReadLastExtendedTradeAndExchangeDates() throws {
+        let intraday = #"{"chart":{"result":[{"meta":{"gmtoffset":-18000},"timestamp":[1795755000,1795755300,1795755600],"indicators":{"quote":[{"close":[110.1,110.4,null]}]}}]}}"#
+        let trade = try XCTUnwrap(OverseasReferenceParser.yahooLastTrade(Data(intraday.utf8)))
+        XCTAssertEqual(trade.price, 110.4, "값이 비어 있는 마지막 봉은 건너뜁니다")
+        XCTAssertEqual(trade.tradedAt, Date(timeIntervalSince1970: 1_795_755_300))
+
+        // 11/27 04:55Z는 뉴욕 시간으로 11/26 23:55다. 거래소 현지 날짜로 묶는다.
+        let daily = #"{"chart":{"result":[{"meta":{"gmtoffset":-18000},"timestamp":[1795703400,1795755300,1795789800],"indicators":{"quote":[{"close":[110.0,null,111.0]}]}}]}}"#
+        XCTAssertEqual(OverseasReferenceParser.yahooDailyCloses(Data(daily.utf8)), ["2026-11-26": 110.0, "2026-11-27": 111.0])
+        XCTAssertNil(OverseasReferenceParser.yahooLastTrade(Data("{\"chart\":{\"result\":[]}}".utf8)))
+    }
+
+    func testOverseasADRUsesShareRatioUsualPremiumAndOnlyTradesAfterTheKRXClose() throws {
+        let dates = ["2026-11-20", "2026-11-21", "2026-11-24", "2026-11-25", "2026-11-26"]
+        let adr = Dictionary(uniqueKeysWithValues: dates.enumerated().map { ($1, 26.0 + Double($0) * 0.2) })
+        let fx = Dictionary(uniqueKeysWithValues: dates.map { ($0, 1_400.0) })
+        // SK텔레콤처럼 ADR이 늘 8% 비싸게 거래되는 경우.
+        let krx = adr.mapValues { $0 * 1_400 / (0.5 * 1.08) }
+        let premium = try XCTUnwrap(DomesticBasisBuilder.adrPremium(adrCloses: adr, fxCloses: fx, krxCloses: krx, sharesPerADR: 0.5))
+        XCTAssertEqual(premium, 1.08, accuracy: 1e-9)
+        XCTAssertNil(DomesticBasisBuilder.adrPremium(adrCloses: adr.filter { $0.key != "2026-11-26" }, fxCloses: fx, krxCloses: krx, sharesPerADR: 0.5),
+                     "표본이 5일보다 적으면 평소 차이를 정하지 않습니다")
+
+        let listing = try XCTUnwrap(KoreanADRCatalog.listing(forKRXCode: "017670"))
+        XCTAssertEqual(listing.sharesPerADR, 0.5)
+        let baseline = DomesticClose(value: 68_000, date: "2026-11-27", isOfficialKRX: true)
+        let rate = FXRate(rate: 1_400, label: "fixture")
+        let afterClose = try XCTUnwrap(OverseasReferenceParser.isoDateTime("2026-11-27T23:40:00+09:00"))
+        let value = try XCTUnwrap(DomesticBasisBuilder.adr(listing, trade: ADRTrade(price: 27, tradedAt: afterClose),
+                                                           premium: premium, fx: rate, baseline: baseline))
+        let expected: Double = 27.0 * 1_400.0 / (0.5 * 1.08)
+        let expectedChange: Double = (expected / 68_000.0 - 1.0) * 100.0
+        XCTAssertEqual(value.basis, .adr)
+        XCTAssertEqual(value.value, expected, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(value.changePercent), expectedChange, accuracy: 1e-9)
+        let beforeClose = try XCTUnwrap(OverseasReferenceParser.isoDateTime("2026-11-27T05:00:00+09:00"))
+        XCTAssertNil(DomesticBasisBuilder.adr(listing, trade: ADRTrade(price: 27, tradedAt: beforeClose),
+                                              premium: premium, fx: rate, baseline: baseline),
+                     "국내 종가보다 먼저 끝난 미국 거래는 새 정보가 아닙니다")
+    }
+
+    func testOverseasMarketLinkedModelRecoversSensitivitiesAndStopsAtRank100() throws {
+        var caps: [String: Double] = ["005930": 1_000, "000660": 500, "MKT001": 10_000, "AAA001": 300, "BBB001": 200, "CCC001": 100]
+        for index in 0..<100 { caps[String(format: "T%05d", index)] = 50 - Double(index) * 0.1 }
+        func gap(_ code: String, _ t: Int) -> Double {
+            let semi = 0.02 * sin(Double(t) * 1.3), market = 0.015 * cos(Double(t) * 0.7), noise = 0.003 * sin(Double(t) * 5.1)
+            switch code {
+            case "005930", "000660": return semi
+            case "MKT001": return market
+            case "AAA001": return 0.5 * semi + 1.0 * market + noise
+            case "BBB001": return 1.5 * market
+            case "CCC001": return 0.02 * sin(Double(t) * 2.9 + 1)
+            default: return market
+            }
+        }
+        let history = (0..<140).map { t in
+            KRXDay(date: String(format: "2026-%03d", t), rows: Dictionary(uniqueKeysWithValues: caps.map { code, cap in
+                (code, KRXDailyRow(name: code, open: t == 0 ? 100 : 100 * (1 + gap(code, t)), close: 100, marketCap: cap))
+            }))
+        }
+        let model = try XCTUnwrap(MarketLinkedModel.fit(history: history))
+        XCTAssertEqual(model.asOf, "2026-139")
+        let aaa = try XCTUnwrap(model.coefficients["AAA001"])
+        XCTAssertEqual(aaa.semiconductor, 0.5, accuracy: 0.02)
+        XCTAssertEqual(aaa.rest, 1.0, accuracy: 0.02)
+        XCTAssertEqual(aaa.days, 139)
+        XCTAssertEqual(model.coefficients["BBB001"]?.rest ?? 0, 1.5, accuracy: 0.01)
+        XCTAssertNil(model.coefficients["CCC001"], "시장과 함께 움직이지 않는 종목은 추정하지 않습니다")
+        XCTAssertNil(model.coefficients["005930"], "영구선물이 있는 반도체 두 종목은 요인이지 추정 대상이 아닙니다")
+        XCTAssertNotNil(model.coefficients["T00093"], "시가총액 100위까지")
+        XCTAssertNil(model.coefficients["T00094"], "101위부터는 변동 없음 가정과 차이가 없어 빼냅니다")
+        XCTAssertEqual(try XCTUnwrap(model.semiconductorWeights["005930"]), 1_000.0 / 1_500, accuracy: 1e-12)
+        XCTAssertNil(MarketLinkedModel.fit(history: Array(history.prefix(100))), "학습 기간이 짧으면 만들지 않습니다")
+    }
+
+    func testOverseasModelFactorsSplitSemiconductorsFromTheRestOfKOSPI200() throws {
+        let coefficient = MarketLinkCoefficient(semiconductor: 0.2, rest: 1.1, rmse: 0.01, rSquared: 0.4, days: 200)
+        let model = MarketLinkedModel(asOf: "2026-11-27", semiconductorWeights: ["005930": 0.6, "000660": 0.4],
+                                      semiconductorShare: 0.4, coefficients: ["035720": coefficient])
+        let factors = try XCTUnwrap(model.factors(semiconductorChanges: ["005930": 2, "000660": 1], kospi200Change: 1))
+        XCTAssertEqual(factors.semiconductor, 0.016, accuracy: 1e-12)
+        XCTAssertEqual(factors.rest, (0.01 - 0.4 * 0.016) / 0.6, accuracy: 1e-12)
+        XCTAssertEqual(try XCTUnwrap(model.expectedChange(for: "035720", factors: factors)), 0.2 * 0.016 + 1.1 * 0.006, accuracy: 1e-12)
+        XCTAssertNil(model.factors(semiconductorChanges: ["005930": 2], kospi200Change: 1))
+        XCTAssertEqual(coefficient.errorPercent, 1.2, accuracy: 1e-9)
+    }
+
+    func testOverseasSnapshotPicksEachStocksBasisByPriority() throws {
+        let now = try XCTUnwrap(OverseasReferenceParser.isoDateTime("2026-11-27T19:59:00+09:00"))
+        var inputs = OverseasReferenceInputs()
+        inputs.quotes = [
+            .hyperliquid: try OverseasReferenceParser.hyperliquid(Data(hyperliquidFixture.utf8)),
+            .binance: ["SKHYNIXUSDT": quote(.binance, "SKHYNIXUSDT", 800, volume: 50_000_000)],
+        ]
+        inputs.fx = FXRate(rate: 1_400, label: "fixture")
+        let day = "2026-11-27"
+        inputs.official = KRXOfficialCloses(
+            stocks: ["005930": DomesticClose(value: 179_100, date: day, isOfficialKRX: true),
+                     "000660": DomesticClose(value: 1_110_000, date: day, isOfficialKRX: true),
+                     "105560": DomesticClose(value: 145_000, date: day, isOfficialKRX: true),
+                     "035720": DomesticClose(value: 60_000, date: day, isOfficialKRX: true),
+                     "000270": DomesticClose(value: 100_000, date: "2026-11-26", isOfficialKRX: true)],
+            kospi200: DomesticClose(value: 758.51, date: day, isOfficialKRX: true),
+            kospi: DomesticClose(value: 4_915.68, date: day, isOfficialKRX: true)
+        )
+        inputs.naverStocks = ["122630": DomesticClose(value: 50_000, date: day, isOfficialKRX: false)]
+        let inSession = try XCTUnwrap(OverseasReferenceParser.isoDateTime("2026-11-27T19:58:00+09:00"))
+        let ended = try XCTUnwrap(OverseasReferenceParser.isoDateTime("2026-11-27T17:00:00+09:00"))
+        inputs.nxtTrades = [
+            "005930": NXTTrade(price: 179_400, tradedAt: inSession, isSessionOpen: true, isPreMarket: false),
+            "035720": NXTTrade(price: 60_300, tradedAt: ended, isSessionOpen: false, isPreMarket: false),
+        ]
+        inputs.adrTrades = ["KB": ADRTrade(price: 105, tradedAt: inSession)]
+        inputs.adrPremiums = ["KB": 1.0]
+        inputs.marketModel = MarketLinkedModel(
+            asOf: day, semiconductorWeights: ["005930": 0.6, "000660": 0.4], semiconductorShare: 0.4,
+            coefficients: ["035720": MarketLinkCoefficient(semiconductor: 0.3, rest: 1.0, rmse: 0.012, rSquared: 0.4, days: 250),
+                           "000270": MarketLinkCoefficient(semiconductor: 0.1, rest: 1.0, rmse: 0.012, rSquared: 0.4, days: 250)]
+        )
+        inputs.listings = [KRXListing(code: "035720", name: "카카오", rank: 30), KRXListing(code: "999990", name: "테스트종목", rank: 500)]
+
+        let snapshot = OverseasReferenceBuilder.snapshot(inputs: inputs, catalog: OverseasCatalog.base, fetchedAt: now)
+
+        let samsung = try XCTUnwrap(snapshot.estimate("kr:005930"))
+        XCTAssertEqual(samsung.basis, .nxt, "세션 중인 NXT 체결이 영구선물보다 앞섭니다")
+        XCTAssertEqual(samsung.primary?.value, 179_400)
+        XCTAssertEqual(samsung.alternatives.first?.basis, .perp)
+        XCTAssertEqual(try XCTUnwrap(samsung.alternatives.first?.value), 134.07 * 1_400, accuracy: 0.001)
+        XCTAssertFalse(samsung.contributions.isEmpty, "거래소별 가격은 그대로 남깁니다")
+
+        let kb = try XCTUnwrap(snapshot.estimate("kr:105560"))
+        XCTAssertEqual(kb.basis, .adr)
+        XCTAssertEqual(try XCTUnwrap(kb.primary?.value), 105 * 1_400, accuracy: 1e-6)
+        XCTAssertEqual(kb.underlying.name, "KB금융")
+        XCTAssertTrue(kb.underlying.matches("SHG") == false && kb.underlying.matches("KB ADR"))
+
+        let kospi200Change: Double = (760.61 / 758.51 - 1.0) * 100.0
+        let leverageExpected: Double = 50_000.0 * (1.0 + 2.0 * kospi200Change / 100.0)
+        let leverage = try XCTUnwrap(snapshot.estimate("kr:122630"))
+        XCTAssertEqual(leverage.basis, .index)
+        XCTAssertEqual(try XCTUnwrap(leverage.primary?.value), leverageExpected, accuracy: 1e-6)
+
+        let kakao = try XCTUnwrap(snapshot.estimate("kr:035720"))
+        XCTAssertEqual(kakao.basis, .model, "종가 뒤 끝난 NXT 체결보다 시장 연동 추정이 앞섭니다")
+        let samsungMove: Double = 134.07 * 1_400.0 / 179_100.0 - 1.0
+        let hynixMove: Double = 800.0 * 1_400.0 / 1_110_000.0 - 1.0
+        let semi: Double = 0.6 * samsungMove + 0.4 * hynixMove
+        let rest: Double = (kospi200Change / 100.0 - 0.4 * semi) / 0.6
+        let kakaoExpected: Double = 60_000.0 * (1.0 + 0.3 * semi + 1.0 * rest)
+        XCTAssertEqual(try XCTUnwrap(kakao.primary?.value), kakaoExpected, accuracy: 1e-6)
+        XCTAssertEqual(kakao.alternatives.map(\.basis), [.nxt])
+        XCTAssertEqual(kakao.underlying.marketCapRank, 30)
+        XCTAssertFalse(kakao.isThin, "거래대금 기준은 영구선물에만 씁니다")
+
+        let kia = try XCTUnwrap(snapshot.estimate("kr:000270"))
+        XCTAssertNil(kia.basis, "코스피 200과 다른 거래일 종가에는 추정치를 곱하지 않습니다")
+
+        let placeholder = try XCTUnwrap(snapshot.estimate("kr:999990"))
+        XCTAssertTrue(placeholder.isPlaceholder)
+        XCTAssertEqual(OverseasFormat.value(placeholder, in: .krw, fx: inputs.fx), "—")
+        XCTAssertEqual(snapshot.modelAsOf, day)
+        XCTAssertEqual(snapshot.modelStockCount, 2)
+
+        // NXT 세션이 끝난 뒤 10분이 지나면 영구선물이 다시 대표값이다.
+        let later = OverseasReferenceBuilder.snapshot(inputs: inputs, catalog: OverseasCatalog.base,
+                                                      fetchedAt: now.addingTimeInterval(15 * 60))
+        let laterSamsung = try XCTUnwrap(later.estimate("kr:005930"))
+        XCTAssertEqual(laterSamsung.basis, .perp)
+        XCTAssertEqual(laterSamsung.alternatives.map(\.basis), [.nxt])
+        XCTAssertEqual(OverseasEstimateView.detailValues(laterSamsung).map(\.basis), [.perp, .nxt],
+                       "근거별 표에는 대표값인 영구선물도 함께 나옵니다")
+        XCTAssertEqual(OverseasEstimateView.detailValues(kakao).map(\.basis), [.model, .nxt])
+    }
+
+    @MainActor
+    func testOverseasSearchShowsUnpricedKOSPIStocksOnlyWhenSearchingAndWatchesPinnedCodes() async throws {
+        let suite = "review-overseas-search-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var inputs = OverseasReferenceInputs()
+        inputs.listings = [KRXListing(code: "999990", name: "테스트종목", rank: 500)]
+        final class Box: @unchecked Sendable { var watched: Set<String> = [] }
+        let box = Box()
+        let fixed = inputs
+        let model = OverseasReferenceModel(defaults: defaults, collect: { _, watched in
+            box.watched = watched
+            return (fixed, OverseasCatalog.base)
+        })
+        await model.refresh()
+        XCTAssertFalse(model.searchResults("").contains { $0.id == "kr:999990" })
+        XCTAssertEqual(model.searchResults("테스트").map(\.id), ["kr:999990"])
+        model.pin("kr:999990")
+        model.pin("us:EWY")
+        await model.refresh()
+        XCTAssertEqual(box.watched, ["999990"], "고른 국내 종목만 국내 시세를 함께 받습니다")
     }
 
     private func legacyWebRecord(date: Date, fearGreed: Double) -> ImportedRecord {
