@@ -158,7 +158,8 @@ struct DashboardView: View {
                     MetricCard("종합 시장 신호", icon: "point.3.connected.trianglepath.dotted") {
                         if let signal { SignalBadge(signal: signal) }
                         else { Text("—").font(.title.bold()) }
-                        Text("인간 60% + 공포·탐욕 역점수 40%").font(.caption).foregroundStyle(.secondary)
+                        Text("인간 50% + 공포·탐욕 역점수 50% · 검증 전 기본값").font(.caption).foregroundStyle(.secondary)
+                            .help("두 지표를 같은 비중으로 합칩니다. 인간지표 이력이 아직 짧아 비중을 자료로 정하지 않았습니다.")
                     }
                     MetricCard("분석한 게시물", icon: "text.bubble.fill") {
                         Text(latestHuman.map { $0.postCount.formatted() } ?? "—")

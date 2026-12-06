@@ -5,7 +5,15 @@ enum IndicatorEngine {
         min(100, max(0, value))
     }
 
-    /// 인간 역지표 60%, 공포·탐욕 역점수 40%. 하나만 있으면 그 값을 그대로 쓴다.
+    /// 종합 점수에서 인간 역지표가 차지하는 비중. 나머지는 공포·탐욕 역점수다.
+    ///
+    /// 검증 전 기본값으로 같은 비중을 쓴다. 처음의 60:40은 근거 없이 정한 값이었고,
+    /// 2026-12 점검 때 인간지표 이력은 7개월(겹치는 독립 표본 약 28개)뿐이라
+    /// 비중을 데이터로 고를 수 없었다. 두 지표의 흔들림 폭이 비슷해(표준편차 약 15·17)
+    /// 같은 비중이면 실제 영향력도 거의 같다. 인간지표가 1년쯤 쌓이면 다시 검증한다.
+    static let combinedHumanWeight = 0.5
+
+    /// 인간 역지표와 공포·탐욕 역점수를 같은 비중으로 합친다. 하나만 있으면 그 값을 그대로 쓴다.
     static func combinedScore(for snapshot: MarketSnapshot?) -> Double? {
         guard let snapshot else { return nil }
         return combinedScore(humanScore: snapshot.humanScore, fearGreedScore: snapshot.fearGreedScore)
@@ -14,7 +22,7 @@ enum IndicatorEngine {
     static func combinedScore(humanScore: Double?, fearGreedScore: Double?) -> Double? {
         let fearContrarian = fearGreedScore.map { 100 - $0 }
         return switch (humanScore, fearContrarian) {
-        case let (.some(human), .some(fear)): clamped(human * 0.6 + fear * 0.4)
+        case let (.some(human), .some(fear)): clamped(human * combinedHumanWeight + fear * (1 - combinedHumanWeight))
         case let (.some(human), .none): clamped(human)
         case let (.none, .some(fear)): clamped(fear)
         case (.none, .none): nil

@@ -1928,6 +1928,15 @@ final class IndicatorEngineTests: XCTestCase {
         XCTAssertTrue(model.pinned.isEmpty)
     }
 
+    func testCombinedScoreWeighsHumanAndContrarianFearGreedEqually() throws {
+        XCTAssertEqual(IndicatorEngine.combinedHumanWeight, 0.5)
+        XCTAssertEqual(try XCTUnwrap(IndicatorEngine.combinedScore(humanScore: 70, fearGreedScore: 80)), 45, accuracy: 1e-9,
+                       "인간 70과 공포·탐욕 역점수 20을 반씩")
+        XCTAssertEqual(IndicatorEngine.combinedScore(humanScore: 70, fearGreedScore: nil), 70)
+        XCTAssertEqual(IndicatorEngine.combinedScore(humanScore: nil, fearGreedScore: 80), 20)
+        XCTAssertNil(IndicatorEngine.combinedScore(humanScore: nil, fearGreedScore: nil))
+    }
+
     // MARK: - 1.10.0 근거 확장 (ADR · NXT · 지수 계산 · 시장 연동 추정)
 
     func testOverseasNaverRealtimeReadsIntegratedCloseAndNXTTrade() throws {
