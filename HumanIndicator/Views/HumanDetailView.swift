@@ -260,6 +260,14 @@ struct HumanDetailView: View {
                     .background(.orange.opacity(0.13), in: Capsule())
             }
             Spacer()
+            // 데이터 최신성은 보조 정보라 별도 카드 대신 이 줄 오른쪽에 둔다.
+            HStack(spacing: 6) {
+                if IndicatorEngine.isDelayed(snapshot.timestamp) { DelayedBadge() }
+                Label(snapshot.timestamp.koreanTimestamp, systemImage: "clock")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .help("이 값을 계산한 시각")
+            }
             if isPinned {
                 Button("최신으로", systemImage: "arrow.uturn.right") { pinnedDate = nil }
                     .buttonStyle(.bordered).controlSize(.small)
@@ -404,7 +412,8 @@ struct HumanDetailView: View {
     }
 
     private func overview(_ snapshot: MarketSnapshot) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 14)], spacing: 14) {
+        // 카드 세 장이 한 줄을 채우도록 최소 폭을 넓힌다. 좁은 창에서는 두 줄, 한 줄로 내려간다.
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 14)], spacing: 14) {
             MetricCard("인간 심리 원점수", icon: "person.wave.2.fill") {
                 ScoreValue(value: snapshot.humanRawScore, suffix: "/100")
                 Text("높을수록 군중 낙관 우세").font(.caption).foregroundStyle(.secondary)
@@ -416,10 +425,6 @@ struct HumanDetailView: View {
             MetricCard("분석 표본", icon: "text.bubble.fill") {
                 Text(snapshot.postCount.formatted()).font(.system(size: 30, weight: .bold, design: .rounded))
                 Text("개 게시물").font(.caption).foregroundStyle(.secondary)
-            }
-            MetricCard("데이터 최신성", icon: "clock.fill") {
-                Text(snapshot.timestamp.koreanTimestamp).font(.headline)
-                if IndicatorEngine.isDelayed(snapshot.timestamp) { DelayedBadge() }
             }
         }
     }
